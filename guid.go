@@ -36,7 +36,9 @@ const (
 
 // Ensure that the constants are not changed without thought.
 var _ [guidsPerCache - 255]struct{}
+var _ [255 - guidsPerCache]struct{}
 var _ [guidCacheByteSize - 4080]struct{}
+var _ [4080 - guidCacheByteSize]struct{}
 
 //==============================================
 // Errors and Variables
@@ -321,7 +323,7 @@ func (r reader) Read(b []byte) (int, error) {
 	// Advance offset by 'alignedN' to keep the NEXT read 16-byte aligned
 	guidCacheRef.index = (offset + alignedN) >> 4
 
-	guidCachePool.Put(guidCacheRef)
+	guidCachePool.Put(guidCacheRefInterface)
 	return n, nil
 } //func (r reader) Read
 
@@ -464,7 +466,7 @@ func New() (g Guid) {
 	g = Guid{UUID: guidCacheRef.buffer[index]}
 
 	guidCacheRef.index = index + 1
-	guidCachePool.Put(guidCacheRef)
+	guidCachePool.Put(guidCacheRefInterface)
 	return g
 }
 
@@ -617,7 +619,7 @@ func Read(b []byte) (n int, err error) {
 // guidCachePool is a sync.Pool that holds guidCache instances.
 var guidCachePool = sync.Pool{
 	New: func() any {
-		return &guidCache{buffer: [guidsPerCache]uuid.UUID{}, index: guidsPerCache}
+		return &guidCache{index: guidsPerCache}
 	},
 }
 
