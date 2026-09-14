@@ -35,10 +35,8 @@ const (
 )
 
 // Ensure that the constants are not changed without thought.
-var _ [guidsPerCache - 255]struct{}
-var _ [255 - guidsPerCache]struct{}
-var _ [guidCacheByteSize - 4080]struct{}
-var _ [4080 - guidCacheByteSize]struct{}
+var _ [0]struct{} = [guidsPerCache - 255]struct{}{}
+var _ [0]struct{} = [guidCacheByteSize - 4080]struct{}{}
 
 //==============================================
 // Errors and Variables
