@@ -1397,6 +1397,38 @@ func TestMustParse_Panic(t *testing.T) {
 	_ = MustParse("FBzYOSdp3VEBK7jzXP#leA")
 }
 
+func TestStaticError_Error(t *testing.T) {
+	tests := []struct {
+		err      error
+		expected string
+	}{
+		{
+			err:      ErrInvalidBase64UrlGuidEncoding,
+			expected: "invalid Base64Url Guid encoding (invalid characters, or length != 22)",
+		},
+		{
+			err:      ErrInvalidGuidSlice,
+			expected: "invalid Guid slice (length < 16 bytes)",
+		},
+		{
+			err:      ErrBufferTooSmallBase64Url,
+			expected: "buffer is too small (length < 22 bytes)",
+		},
+		{
+			err:      staticError("custom static error"),
+			expected: "custom static error",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.expected, func(t *testing.T) {
+			if got := tt.err.Error(); got != tt.expected {
+				t.Errorf("Error() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}
+
 func ExampleNew() {
 	g := New()     // new random Guid
 	fmt.Println(g) // calls g.String(), which returns the Base64Url encoded string

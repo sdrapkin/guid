@@ -47,13 +47,19 @@ var (
 	Reader reader = _reader
 )
 
-var (
+type staticError string
+
+func (err staticError) Error() string { return string(err) } // err is already a string
+
+const (
 	// ErrInvalidBase64UrlGuidEncoding is returned when a Base64Url string does not represent a valid Guid.
-	ErrInvalidBase64UrlGuidEncoding = errors.New("invalid Base64Url Guid encoding (invalid characters, or length != 22)")
+	ErrInvalidBase64UrlGuidEncoding = staticError("invalid Base64Url Guid encoding (invalid characters, or length != 22)")
+
 	// ErrInvalidGuidSlice is returned when a byte slice cannot represent a valid Guid (length < 16 bytes).
-	ErrInvalidGuidSlice = errors.New("invalid Guid slice (length < 16 bytes)")
+	ErrInvalidGuidSlice = staticError("invalid Guid slice (length < 16 bytes)")
+
 	// ErrBufferTooSmallBase64Url is returned when a destination slice is too small to receive the text-encoded Guid.
-	ErrBufferTooSmallBase64Url = fmt.Errorf("buffer is too small (length < %d bytes)", GuidBase64UrlByteSize)
+	ErrBufferTooSmallBase64Url = staticError("buffer is too small (length < 22 bytes)")
 )
 
 //==============================================
@@ -191,7 +197,7 @@ func (g *Guid) UnmarshalJSON(data []byte) error {
 		data[0] != '"' ||
 		data[GuidBase64UrlByteSize+1] != '"' ||
 		!DecodeBase64URL(g.UUID[:], data[1:1+GuidBase64UrlByteSize]) {
-		return fmt.Errorf("guid: cannot unmarshal JSON string %q into a Guid", string(data))
+		return errors.New("guid: cannot unmarshal JSON string [" + string(data) + "] into a Guid")
 	}
 	return nil
 }
