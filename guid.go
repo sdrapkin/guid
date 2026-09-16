@@ -37,6 +37,7 @@ const (
 // Ensure that the constants are not changed without thought.
 var _ [0]struct{} = [guidsPerCache - 255]struct{}{}
 var _ [0]struct{} = [guidCacheByteSize - 4080]struct{}{}
+var _ [0]struct{} = [unsafe.Sizeof(uuid.UUID{}) - GuidByteSize]struct{}{}
 
 //==============================================
 // Errors and Variables
