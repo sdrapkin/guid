@@ -1,4 +1,4 @@
-# guid [![codecov](https://codecov.io/github/sdrapkin/guid/branch/master/graph/badge.svg?token=ARQFUQD5VP)](https://codecov.io/github/sdrapkin/guid) [![Mentioned in Awesome Go](https://awesome.re/mentioned-badge.svg)](https://github.com/avelino/awesome-go#uuid) 
+# guid [![codecov](https://codecov.io/github/sdrapkin/guid/branch/master/graph/badge.svg?token=ARQFUQD5VP)](https://codecov.io/github/sdrapkin/guid) [![Mentioned in Awesome Go](https://awesome.re/mentioned-badge.svg)](https://github.com/avelino/awesome-go#uuid)  [![Go Reference](https://pkg.go.dev/badge/github.com/sdrapkin/guid.svg)](https://pkg.go.dev/github.com/sdrapkin/guid)
 ## Fast cryptographically secure Guid generator for Go.<br>By [Stan Drapkin](https://github.com/sdrapkin/).
 
 `Guid` is a 16-byte struct filled with 128 cryptographically strong bits. Its bytes are available through `g.UUID[:]`.
@@ -59,10 +59,10 @@ Functions and value-receiver methods are safe for concurrent use when called wit
 | `guid.Parse(s string)` `(Guid, error)` | Parse a Base64Url string into a Guid |
 | `guid.MustParse(s string)` `Guid` | Parse a Base64Url string or panic on invalid input |
 | `guid.ParseBytes(src []byte)` `(Guid, error)` | Parse Base64Url bytes to a Guid |
-| `guid.FromBytes(src []byte)` `(Guid, error)` | Create a Guid from a slice |
-| `guid.DecodeBase64URL(dst []byte, src []byte)` `(ok bool)` | Decode the first 22 bytes of a Base64Url input into `dst` |
+| `guid.FromBytes(src []byte)` `(Guid, error)` | Create a Guid from the first 16 bytes of a slice (`len >= 16`) |
+| `guid.DecodeBase64URL(dst []byte, src []byte)` `(ok bool)` | Decode 22 canonical Base64Url bytes into `dst` (leaves `dst` unmodified on error) |
 | `guid.Read(p []byte)` `(int, error)` | Fill a byte slice with secure random bytes |
-| `guid.Reader` 🔥 implements `io.Reader` | Faster alternative to `crypto/rand` |
+| `guid.Reader` 🔥 implements `io.Reader` | Faster alternative to `crypto/rand.Reader` |
 | `guid.Nil()` `Guid` | The zero-value Guid |
 | `guid.Max()` `Guid` | The maximum Guid |
 
@@ -71,10 +71,11 @@ Functions and value-receiver methods are safe for concurrent use when called wit
 | `.String()` `string` | Encodes the Guid into a 22-char Base64Url string (`fmt.Stringer`) |
 | `.EncodeBase64URL(dst []byte)` `error` | Encodes into a destination slice |
 | `.Compare(other Guid)` `int` | Lexicographic comparison using big-endian byte order |
-| `.MarshalBinary()` | Implements `encoding.BinaryMarshaler` |
-| `.UnmarshalBinary()` | Implements `encoding.BinaryUnmarshaler` |
-| `.MarshalText()` | Implements `encoding.TextMarshaler` |
-| `.UnmarshalText()` | Implements `encoding.TextUnmarshaler` |
+| `.MarshalBinary()` `([]byte, error)` | Implements `encoding.BinaryMarshaler` |
+| `.AppendBinary(b []byte)` `([]byte, error)` | Appends the 16-byte binary representation to `b` (`encoding.BinaryAppender`) |
+| `.UnmarshalBinary(data []byte)` `error` | Decodes exactly 16 bytes (`encoding.BinaryUnmarshaler`) |
+| `.MarshalText()` `([]byte, error)` | Implements `encoding.TextMarshaler` |
+| `.UnmarshalText(data []byte)` `error` | Decodes 22 canonical Base64Url bytes (`encoding.TextUnmarshaler`) |
 | `.AppendText(b []byte)` `([]byte, error)` | Appends the Base64Url encoding to `b` (`encoding.TextAppender`) |
 | `.MarshalJSON()` `([]byte, error)` | Encodes the Guid as a JSON string |
 | `.UnmarshalJSON(data []byte)` `error` | Decodes a JSON string or `null` into the Guid |
@@ -85,6 +86,7 @@ Functions and value-receiver methods are safe for concurrent use when called wit
 | `GuidPG.Compare(other GuidPG)` `int` | Lexicographic comparison using big-endian byte order |
 | `GuidSS.Compare(other GuidSS)` `int` | Comparison using SQL Server's Guid byte ordering rules |
 | `GuidSS.LoadFromSQLServerBytes(src []byte)` `error` | Loads 16 bytes into `GuidSS` in SQL Server byte order |
+| `GuidSS.SQLServerBytes()` `[16]byte` | Returns the 16 bytes in SQL Server mixed-endian byte order |
 
 ## Sequential Guids 🔥
 `guid` includes two special types, `GuidPG` and `GuidSS`, with time-ordered layouts intended for database keys. They can improve locality for workloads whose database ordering matches the corresponding layout, but actual index and `INSERT` behavior depends on the database, schema, and workload. Ordering is only guaranteed at the precision of the `time.Now()` timestamp used to create each value.
@@ -117,7 +119,7 @@ func main() {
 	for range 10 {
 		gpg := guid.NewPG()
 		gss := guid.NewSS()
-		fmt.Println(&gpg, hex.EncodeToString(gpg.UUID[:]), &gss, hex.EncodeToString(gss.UUID[:]))
+		fmt.Println(gpg, hex.EncodeToString(gpg.UUID[:]), gss, hex.EncodeToString(gss.UUID[:]))
 	}
 
 	gpg := guid.NewPG()
@@ -144,7 +146,7 @@ GFEU88w5PqTsYX0kcZzL6Q 185114f3cc393ea4ec617d24719ccbe9 yFIlRwKZJNo-pBhRFPPMOQ c
 
 ## Interoperability with Go's `uuid.UUID`
 
-Go 1.27's built-in [`uuid.UUID`](https://pkg.go.dev/uuid) is a `[16]byte` type. `Guid.UUID`, and the promoted `UUID` field on `GuidPG` and `GuidSS`, can be converted by value:
+Go 1.27's built-in [`uuid.UUID`](https://pkg.go.dev/uuid) is a `[16]byte` type. `Guid.UUID`, and the promoted `UUID` field on `GuidPG` and `GuidSS`, already have type `uuid.UUID`:
 ```go
 package main
 
@@ -152,7 +154,6 @@ import (
 	"fmt"
 
 	"github.com/sdrapkin/guid"
-	"uuid"
 )
 
 func main() {
@@ -165,10 +166,10 @@ func main() {
 	fmt.Println(gss.UUID) // exposes as UUID
 
 	g.UUID[0], g.UUID[1] = 0xAB, 0xCD
-	fmt.Println(g)
+	fmt.Println(g.UUID)
 }
 ```
-```go
+```
 05166521-a124-9d0c-cb11-7f0cbf3a030c
 1852e32a-5aac-bb9c-bffc-b330606813af
 7e8badae-57f8-c88d-bb9c-1852e32a5aac
@@ -177,7 +178,7 @@ abcd6521-a124-9d0c-cb11-7f0cbf3a030c
 
 ## FIPS Ready
 * **FIPS-140 compatible** (https://go.dev/doc/security/fips140)
-	* set `GODEBUG=fips140=on` environment variable
+	* set `GODEBUG=fips140=on` (or `GODEBUG=fips140=only`) environment variable
 	* https://go.dev/blog/fips140
 
 ## Recorded Benchmarks
@@ -186,17 +187,20 @@ These results were recorded on Windows amd64 with Go 1.27. They are reference me
 
 | Benchmark | Time per Op | Bytes per Op | Allocs per Op |
 |---|---|---|---|
-| `guid.New()` x10 | 255.6 ns/op | 0 B/op | 0 allocs/op |
-| `guid.NewString()` x10 | 686.3 ns/op | 240 B/op | 10 allocs/op |
-| `Guid.String()` x10 | 175.3 ns/op | 0 B/op | 0 allocs/op |
-| `guid.New()` x10 parallel | 91.27 ns/op | 0 B/op | 0 allocs/op |
-| `guid.NewString()` x10 parallel | 498.2 ns/op | 240 B/op | 10 allocs/op |
-| `guid.NewPG()` x10 | 366.1 ns/op | 0 B/op | 0 allocs/op |
-| `guid.NewSS()` x10 | 380.4 ns/op | 0 B/op | 0 allocs/op |
-| `uuid.New()` x10 | 1712 ns/op | 0 B/op | 0 allocs/op |
-| `uuid.NewV7()` x10 | 1819 ns/op | 0 B/op | 0 allocs/op |
-| `uuid.New()` x10 parallel | 748.7 ns/op | 0 B/op | 0 allocs/op |
-| `uuid.NewV7()` x10 parallel | 2818 ns/op | 0 B/op | 0 allocs/op |
+| `guid.New()` x10 | 259.1 ns/op | 0 B/op | 0 allocs/op |
+| `guid.NewString()` x10 | 809.3 ns/op | 240 B/op | 10 allocs/op |
+| `Guid.String()` x10 | 396.2 ns/op | 240 B/op | 10 allocs/op |
+| `guid.New()` x10 parallel | 91.76 ns/op | 0 B/op | 0 allocs/op |
+| `guid.NewString()` x10 parallel | 441.8 ns/op | 240 B/op | 10 allocs/op |
+| `guid.NewPG()` x10 | 348.9 ns/op | 0 B/op | 0 allocs/op |
+| `guid.NewSS()` x10 | 371.6 ns/op | 0 B/op | 0 allocs/op |
+| `guid.NewPG()` x10 parallel | 129.2 ns/op | 0 B/op | 0 allocs/op |
+| `guid.NewSS()` x10 parallel | 137.0 ns/op | 0 B/op | 0 allocs/op |
+| `uuid.New()` x10 | 2098 ns/op | 0 B/op | 0 allocs/op |
+| `uuid.NewV7()` x10 | 1817 ns/op | 0 B/op | 0 allocs/op |
+| `uuid.String()` x10 | 754.2 ns/op | 480 B/op | 10 allocs/op |
+| `uuid.New()` x10 parallel | 719.6 ns/op | 0 B/op | 0 allocs/op |
+| `uuid.NewV7()` x10 parallel | 3254 ns/op | 0 B/op | 0 allocs/op |
 
 For historical reader and alternative-library measurements, see [BENCHMARKS.md](BENCHMARKS.md). Those results were collected from earlier code and environments and should not be compared directly with the current table.
 
@@ -224,13 +228,13 @@ import "github.com/sdrapkin/guid"
 ```
 ## JSON Support
 
-`Guid` supports JSON marshalling and unmarshalling for both value and pointer types:
+`Guid` supports JSON marshaling and unmarshaling for both value and pointer types:
 
 - Value fields serialize as 22-character Base64Url strings.
 - Pointer fields serialize as strings or `null` (for nil pointers).
 - Zero-value Guids (`guid.Nil()`) are handled correctly.
 
-### Example: JSON Marshalling
+### Example: JSON Marshaling
 ```go
 package main
 
