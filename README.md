@@ -101,7 +101,7 @@ Both `GuidPG` and `GuidSS` contain an embedded `Guid`, so they expose its value 
 
 ***
 
-### Sequential Guid Example:
+### Sequential Guid Example: [run](https://go.dev/play/p/fmH8dl6C4Jf)
 
 ```go
 package main
@@ -115,7 +115,7 @@ import (
 
 func main() {
 	fmt.Printf("%s\t       %s\t\t\t\t%s\t       %s\n",
-	"gpg.String()", "hex(gpg)", "gss.String()", "hex(gss)")
+		"gpg.String()", "hex(gpg)", "gss.String()", "hex(gss)")
 	for range 10 {
 		gpg := guid.NewPG()
 		gss := guid.NewSS()
