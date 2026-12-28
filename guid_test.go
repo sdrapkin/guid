@@ -1,12 +1,15 @@
+//go:build go1.27
+
 package guid
 
 import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math/rand"
-	"reflect"
+	"io"
+	"math/rand/v2"
 	"runtime"
 	"slices"
 	"sync"
@@ -18,18 +21,18 @@ import (
 //*******************
 // Helpful commands:
 //
-// go test -v -coverprofile="coverage.txt"
+// go test -race -v -coverprofile="coverage.txt"
 // go tool cover -func="coverage.txt"
 // go tool cover -html="coverage.txt"
-// gocyclo -over 15 .
+// go test -fuzz=^FuzzParse$ -fuzztime=10s
 // go test -bench=".*" -benchmem -benchtime=4s
 //*******************
 
+// testcases is shared with guid_benchmarks_test.go (expects 20 entries).
 var testcases = []struct {
 	guidAsHex string
 	base64Url string
 }{
-	// Same test cases: guid hex string, and expected Base64Url string
 	{"00000000000000000000000000000000", "AAAAAAAAAAAAAAAAAAAAAA"},
 	{"ffffffffffffffffffffffffffffffff", "_____________________w"},
 	{"1234567890abcdef1234567890abcdef", "EjRWeJCrze8SNFZ4kKvN7w"},
@@ -52,12 +55,21 @@ var testcases = []struct {
 	{"8F29EAE3EF26F279E43AEAE0CD5EE306", "jynq4-8m8nnkOurgzV7jBg"},
 }
 
-func TestGuidLength(t *testing.T) {
-	guidLength := len(New().UUID)
-	if guidLength != GuidByteSize {
-		t.Errorf("Generated Guid should have length [%d], got [%d]", GuidByteSize, guidLength)
+var testUUID = MustParse("FBzYOSdp3VEBK7jzXPZleA")
+
+func duplicatesFound(guids []Guid) bool {
+	seen := make(map[Guid]struct{}, len(guids))
+	for _, g := range guids {
+		seen[g] = struct{}{}
 	}
-} //TestGuidLength()
+	return len(seen) != len(guids)
+}
+
+func TestGuidLength(t *testing.T) {
+	if got := len(New().UUID); got != GuidByteSize {
+		t.Errorf("Generated Guid length = %d, want %d", got, GuidByteSize)
+	}
+}
 
 func TestGenerateGuids(t *testing.T) {
 	guids := make([]Guid, 1_000_000)
@@ -65,14 +77,12 @@ func TestGenerateGuids(t *testing.T) {
 		guids[i] = New()
 	}
 	guids[len(guids)-1] = Nil()
-	//guids[len(guids)-2] = Nil() // simulate a failed test
 	if duplicatesFound(guids) {
-		t.Errorf("Duplicate Guids found")
+		t.Error("Duplicate Guids found")
 	}
-} //TestGenerateGuids()
+}
 
 func TestGenerateGuidsInParallel(t *testing.T) {
-	t.Parallel()
 	const total = 4_000_000
 	guids := make([]Guid, total)
 	numCPUs := runtime.NumCPU()
@@ -82,40 +92,28 @@ func TestGenerateGuidsInParallel(t *testing.T) {
 	t.Logf("Using %d CPUs for parallel GUID generation", numCPUs)
 	wg.Add(numCPUs)
 
-	for i := range numCPUs { // Concurrently generate GUIDs
+	for i := range numCPUs {
 		go func(workerID int) {
 			defer wg.Done()
 			start := workerID * chunkSize
 			end := start + chunkSize
 			if workerID == numCPUs-1 {
-				end = total // Ensure the last worker covers any remaining GUIDs
+				end = total
 			}
-
 			for j := start; j < end; j++ {
 				g := New()
-				_ = g.String() // also test that .String() never panics
+				_ = g.String()
 				guids[j] = g
 			}
 		}(i)
-	} // for
+	}
 	wg.Wait()
 
 	guids[len(guids)-1] = Nil()
-	//guids[len(guids)-2] = Nil() // simulate a failed test
 	if duplicatesFound(guids) {
-		t.Errorf("Duplicate Guids found")
+		t.Error("Duplicate Guids found")
 	}
 }
-
-func duplicatesFound(guids []Guid) bool {
-	lenGuids := len(guids)
-	guidMap := make(map[Guid]struct{}, lenGuids)
-
-	for i := range guids {
-		guidMap[guids[i]] = struct{}{}
-	}
-	return len(guidMap) != lenGuids
-} //duplicatesFound
 
 func TestGuid_AppendText(t *testing.T) {
 	g := New()
@@ -136,9 +134,9 @@ func TestGuid_AppendText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		expected := "prefix-" + g.String()
-		if string(b) != expected {
-			t.Errorf("got %q, want %q", string(b), expected)
+		want := "prefix-" + g.String()
+		if string(b) != want {
+			t.Errorf("got %q, want %q", string(b), want)
 		}
 	})
 
@@ -154,68 +152,88 @@ func TestGuid_AppendText(t *testing.T) {
 	})
 }
 
+func TestGuid_AppendBinary(t *testing.T) {
+	g := New()
+
+	t.Run("Append to nil slice", func(t *testing.T) {
+		b, err := g.AppendBinary(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bytes.Equal(b, g.UUID[:]) {
+			t.Errorf("got %x, want %x", b, g.UUID[:])
+		}
+	})
+
+	t.Run("Append to existing prefix", func(t *testing.T) {
+		prefix := []byte{0xDE, 0xAD}
+		b, err := g.AppendBinary(prefix)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := append([]byte{0xDE, 0xAD}, g.UUID[:]...)
+		if !bytes.Equal(b, want) {
+			t.Errorf("got %x, want %x", b, want)
+		}
+	})
+
+	t.Run("Append with pre-allocated capacity", func(t *testing.T) {
+		buf := make([]byte, 0, 64)
+		b, err := g.AppendBinary(buf)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bytes.Equal(b, g.UUID[:]) {
+			t.Errorf("got %x, want %x", b, g.UUID[:])
+		}
+	})
+}
+
 func TestValueReceivers(t *testing.T) {
-	// Verify unaddressable constructor returns allow direct method chaining
-	str := New().String()
-	if len(str) != GuidBase64UrlByteSize {
+	if str := New().String(); len(str) != GuidBase64UrlByteSize {
 		t.Errorf("New().String() length = %d, want %d", len(str), GuidBase64UrlByteSize)
 	}
-
-	pgTS := NewPG().Timestamp()
-	if pgTS.IsZero() {
+	if NewPG().Timestamp().IsZero() {
 		t.Error("NewPG().Timestamp() returned zero time")
 	}
-
-	ssTS := NewSS().Timestamp()
-	if ssTS.IsZero() {
+	if NewSS().Timestamp().IsZero() {
 		t.Error("NewSS().Timestamp() returned zero time")
 	}
-
-	// Verify Stringer formatting directly on value type
 	g := New()
-	formatted := fmt.Sprintf("%s", g)
-	if formatted != g.String() {
+	if formatted := fmt.Sprintf("%s", g); formatted != g.String() {
 		t.Errorf("fmt.Sprintf(%%s, g) = %q, want %q", formatted, g.String())
 	}
 }
 
 func TestGuid_ToBase64Url_RoundTrip(t *testing.T) {
 	for _, tc := range testcases {
-		// Decode hex string to bytes
-		bytes, err := hex.DecodeString(tc.guidAsHex)
+		raw, err := hex.DecodeString(tc.guidAsHex)
 		if err != nil {
 			t.Fatalf("Failed to decode hex string %q: %v", tc.guidAsHex, err)
 		}
-		if len(bytes) != GuidByteSize {
-			t.Fatalf("Decoded hex string %q to %d bytes, want %d", tc.guidAsHex, len(bytes), GuidByteSize)
+		if len(raw) != GuidByteSize {
+			t.Fatalf("Decoded hex string %q to %d bytes, want %d", tc.guidAsHex, len(raw), GuidByteSize)
 		}
 
-		// Convert bytes to Guid
 		var g1 Guid
-		copy(g1.UUID[:], bytes)
+		copy(g1.UUID[:], raw)
 
-		// Convert Guid to Base64Url string
-		b64url := g1.String()
-		if b64url != tc.base64Url {
-			t.Errorf("Guid %q: got Base64Url %q, want %q", tc.guidAsHex, b64url, tc.base64Url)
+		if got := g1.String(); got != tc.base64Url {
+			t.Errorf("Guid %q: got Base64Url %q, want %q", tc.guidAsHex, got, tc.base64Url)
 		}
 
-		// Round-trip: parse Base64Url string back to Guid
-		g2, err := Parse(b64url)
+		g2, err := Parse(tc.base64Url)
 		if err != nil {
-			t.Errorf("Failed to parse Base64Url string %q: %v", b64url, err)
+			t.Errorf("Parse(%q) failed: %v", tc.base64Url, err)
 			continue
 		}
 		if g1 != g2 {
-			t.Errorf("Round-trip mismatch: original Guid %x, after parse %x", g1, g2)
+			t.Errorf("Round-trip mismatch: original %x, parsed %x", g1, g2)
 		}
 	}
 }
 
 func TestGuid_Marshaling_ZeroAndNilInputs(t *testing.T) {
-	var g Guid
-
-	//--- UnmarshalBinary ---
 	t.Run("UnmarshalBinary", func(t *testing.T) {
 		errorCases := []struct {
 			name  string
@@ -224,44 +242,42 @@ func TestGuid_Marshaling_ZeroAndNilInputs(t *testing.T) {
 			{"nil input", nil},
 			{"empty slice", []byte{}},
 			{"short slice", []byte{1, 2, 3}},
+			{"15 bytes", make([]byte, GuidByteSize-1)},
+			{"17 bytes", make([]byte, GuidByteSize+1)},
+			{"32 bytes", make([]byte, 32)},
 		}
 
 		for _, tc := range errorCases {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := g.UnmarshalBinary(tc.input); err == nil {
-					t.Error("expected an error but got nil")
+				g := testUUID
+				if err := g.UnmarshalBinary(tc.input); !errors.Is(err, ErrInvalidGuidSlice) {
+					t.Errorf("UnmarshalBinary(%d bytes) err = %v, want %v", len(tc.input), err, ErrInvalidGuidSlice)
+				}
+				if g != testUUID {
+					t.Errorf("UnmarshalBinary mutated Guid on error: got %v, want %v", g, testUUID)
 				}
 			})
 		}
-
-		t.Run("succeeds on long slice", func(t *testing.T) {
-			longSlice := make([]byte, 32)
-			if err := g.UnmarshalBinary(longSlice); err != nil {
-				t.Errorf("expected no error but got: %v", err)
-			}
-		})
 	})
 
-	//--- MarshalBinary ---
 	t.Run("MarshalBinary", func(t *testing.T) {
-		g2 := New()
-		marshalledSlice, err := g2.MarshalBinary()
+		g := New()
+		marshaled, err := g.MarshalBinary()
 		if err != nil {
-			t.Fatalf("expected no error but got: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(marshalledSlice) != GuidByteSize {
-			t.Errorf("got %d bytes, want %d", len(marshalledSlice), GuidByteSize)
+		if len(marshaled) != GuidByteSize {
+			t.Errorf("got %d bytes, want %d", len(marshaled), GuidByteSize)
 		}
-		if !bytes.Equal(g2.UUID[:], marshalledSlice) {
-			t.Errorf("marshalled slice is not equal to the original guid")
+		if !bytes.Equal(g.UUID[:], marshaled) {
+			t.Error("marshaled slice does not match original Guid")
 		}
-		g2.UUID[0] ^= 0x01
-		if bytes.Equal(g2.UUID[:], marshalledSlice) {
-			t.Errorf("changes to original guid propagate to the marshalled slice")
+		g.UUID[0] ^= 0x01
+		if bytes.Equal(g.UUID[:], marshaled) {
+			t.Error("mutating original Guid affected marshaled slice")
 		}
 	})
 
-	//--- UnmarshalText ---
 	t.Run("UnmarshalText", func(t *testing.T) {
 		errorCases := []struct {
 			name  string
@@ -271,57 +287,64 @@ func TestGuid_Marshaling_ZeroAndNilInputs(t *testing.T) {
 			{"empty slice", []byte{}},
 			{"short input", []byte("short")},
 			{"invalid chars", []byte("!@#$%^&*()_+{}|")},
+			{"valid prefix with trailing garbage", []byte("AAAAAAAAAAAAAAAAAAAAAAextra")},
+			{"valid prefix with 1 extra char", []byte("AAAAAAAAAAAAAAAAAAAAAAA")},
+			{"padded base64url", []byte("AAAAAAAAAAAAAAAAAAAAAA==")},
+			{"non-zero final padding bits", []byte("AAAAAAAAAAAAAAAAAAAAAB")},
+			{"invalid final chars", []byte("AAAAAAAAAAAAAAAAAAAA!!")},
 		}
 
 		for _, tc := range errorCases {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := g.UnmarshalText(tc.input); err == nil {
-					t.Error("expected an error but got nil")
+				g := testUUID
+				if err := g.UnmarshalText(tc.input); !errors.Is(err, ErrInvalidBase64UrlGuidEncoding) {
+					t.Errorf("UnmarshalText(%q) err = %v, want %v", tc.input, err, ErrInvalidBase64UrlGuidEncoding)
+				}
+				if g != testUUID {
+					t.Errorf("UnmarshalText mutated Guid on error: got %v, want %v", g, testUUID)
 				}
 			})
 		}
 	})
 
-	//--- MarshalText ---
 	t.Run("MarshalText", func(t *testing.T) {
+		var g Guid
 		txt, err := g.MarshalText()
 		if err != nil {
-			t.Fatalf("expected no error but got: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(txt) != 22 {
-			t.Errorf("got %d bytes, want 22", len(txt))
+		if len(txt) != GuidBase64UrlByteSize {
+			t.Errorf("got %d bytes, want %d", len(txt), GuidBase64UrlByteSize)
 		}
 	})
 }
 
 func TestGuid_Parse_and_ParseBytes(t *testing.T) {
-	//--- Parse and ParseBytes ---
 	t.Run("Parse", func(t *testing.T) {
-		if _, err := Parse(""); err == nil {
-			t.Error("Parse(\"\") should fail")
-		}
-		if _, err := Parse("short"); err == nil {
-			t.Error("Parse(\"short\") should fail")
+		for _, in := range []string{"", "short", "AAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAA=="} {
+			if _, err := Parse(in); !errors.Is(err, ErrInvalidBase64UrlGuidEncoding) {
+				t.Errorf("Parse(%q) err = %v, want %v", in, err, ErrInvalidBase64UrlGuidEncoding)
+			}
 		}
 	})
 
 	t.Run("ParseBytes", func(t *testing.T) {
-		if _, err := ParseBytes(nil); err == nil {
-			t.Error("ParseBytes(nil) should fail")
-		}
-		if _, err := ParseBytes([]byte{}); err == nil {
-			t.Error("ParseBytes(empty) should fail")
+		for _, in := range [][]byte{nil, {}, []byte("short"), []byte("AAAAAAAAAAAAAAAAAAAAAAA")} {
+			if _, err := ParseBytes(in); !errors.Is(err, ErrInvalidBase64UrlGuidEncoding) {
+				t.Errorf("ParseBytes(%q) err = %v, want %v", in, err, ErrInvalidBase64UrlGuidEncoding)
+			}
 		}
 	})
 }
 
 func TestGuidStringEqualMarshalText(t *testing.T) {
-	for range 10000 {
+	for range 10_000 {
 		g := New()
 		s := g.String()
-		txt, _ := g.MarshalText()
-
-		// String should match MarshalText
+		txt, err := g.MarshalText()
+		if err != nil {
+			t.Fatalf("MarshalText failed: %v", err)
+		}
 		if s != string(txt) {
 			t.Errorf("String() != MarshalText(): %q vs %q", s, string(txt))
 		}
@@ -336,49 +359,57 @@ func TestParseAndDecodeBase64URL(t *testing.T) {
 			continue
 		}
 
-		// Test with DecodeBase64URL
 		var g2 Guid
-		ok := DecodeBase64URL(g2.UUID[:], []byte(tc.base64Url))
-		if !ok {
+		if !DecodeBase64URL(g2.UUID[:], []byte(tc.base64Url)) {
 			t.Errorf("DecodeBase64URL(%q) failed", tc.base64Url)
 		}
-		if string(g2.UUID[:]) != string(g1.UUID[:]) {
-			t.Errorf("DecodeBase64URL result mismatch")
+		if g2 != g1 {
+			t.Errorf("DecodeBase64URL(%q) = %x, want %x", tc.base64Url, g2, g1)
 		}
 	}
 
-	// Test with undersized output slice
-	var undersizedDst [15]byte
+	// Undersized output slice must fail without modifying dst.
+	var undersizedDst [GuidByteSize - 1]byte
+	for i := range undersizedDst {
+		undersizedDst[i] = 0xAA
+	}
+	wantUndersized := undersizedDst
 	if DecodeBase64URL(undersizedDst[:], []byte("AAAAAAAAAAAAAAAAAAAAAA")) {
 		t.Error("DecodeBase64URL should fail when dst slice is under 16 bytes")
 	}
-
-	// Test with invalid input
-	var g Guid
-	if DecodeBase64URL(g.UUID[:], []byte("")) {
-		t.Error("DecodeBase64URL(\"\") should fail")
-	}
-	if DecodeBase64URL(g.UUID[:], []byte("short")) {
-		t.Error("DecodeBase64URL(\"short\") should fail")
-	}
-	if DecodeBase64URL(g.UUID[:], []byte("AAAAAAAAAAAAAAAAAAAAAB")) {
-		t.Error("DecodeBase64URL should fail when final Base64 padding bits are non-zero")
-	}
-	if DecodeBase64URL(g.UUID[:], []byte("!@#$%^&*()_+{}|")) {
-		t.Error("DecodeBase64URL(invalid chars) should fail")
+	if undersizedDst != wantUndersized {
+		t.Error("DecodeBase64URL modified undersized dst on error")
 	}
 
-	// Test with non-ASCII/Unicode input
+	// Invalid inputs must fail without modifying dst.
 	unicodeStr := "こんaにちは世ち"
-	unicodeStrBytes := []byte(unicodeStr)
-	if len(unicodeStrBytes) != GuidBase64UrlByteSize {
-		t.Fatalf("Unicode test setup failure: expected 22 bytes, got %d", len(unicodeStrBytes))
+	if len(unicodeStr) != GuidBase64UrlByteSize {
+		t.Fatalf("Unicode test setup failure: expected %d bytes, got %d", GuidBase64UrlByteSize, len(unicodeStr))
 	}
-	if DecodeBase64URL(g.UUID[:], unicodeStrBytes) {
-		t.Errorf("DecodeBase64URL(%q) should fail", unicodeStr)
+
+	invalidInputs := []string{
+		"",
+		"short",
+		"!@#$%^&*()_+{}|",
+		"!AAAAAAAAAAAAAAAAAAAAA", // invalid at index 0
+		"AAAAAAAAAA!AAAAAAAAAAA", // invalid at index 10
+		"AAAAAAAAAAAAAAAAAAAA!A", // invalid at index 20
+		"AAAAAAAAAAAAAAAAAAAAA!", // invalid at index 21
+		"AAAAAAAAAAAAAAAAAAAAAB", // non-zero trailing padding bits
+		unicodeStr,
 	}
-	if _, err := Parse(unicodeStr); err == nil {
-		t.Errorf("Parse(%q) should fail", unicodeStr)
+
+	for _, in := range invalidInputs {
+		g := testUUID
+		if DecodeBase64URL(g.UUID[:], []byte(in)) {
+			t.Errorf("DecodeBase64URL(%q) should fail", in)
+		}
+		if g != testUUID {
+			t.Errorf("DecodeBase64URL(%q) mutated dst on failure: got %x, want %x", in, g.UUID, testUUID.UUID)
+		}
+		if _, err := Parse(in); err == nil {
+			t.Errorf("Parse(%q) should fail", in)
+		}
 	}
 }
 
@@ -410,12 +441,12 @@ func TestDecodeBase64URL_ValidFinalSextets(t *testing.T) {
 }
 
 func TestMax(t *testing.T) {
-	gmax := Guid{}
+	var gmax Guid
 	for i := range len(gmax.UUID) {
 		gmax.UUID[i] = 0xFF
 	}
 	if gmax != Max() {
-		t.Error("guid.Max is wrong!")
+		t.Errorf("Max() = %x, want %x", Max(), gmax)
 	}
 }
 
@@ -457,6 +488,7 @@ func TestGuidEquality(t *testing.T) {
 
 func TestGuidMarshalUnmarshalRoundTrip(t *testing.T) {
 	g := New()
+
 	bin, err := g.MarshalBinary()
 	if err != nil {
 		t.Fatalf("MarshalBinary failed: %v", err)
@@ -466,7 +498,7 @@ func TestGuidMarshalUnmarshalRoundTrip(t *testing.T) {
 		t.Fatalf("UnmarshalBinary failed: %v", err)
 	}
 	if g != g2 {
-		t.Errorf("MarshalBinary/UnmarshalBinary round-trip mismatch")
+		t.Error("MarshalBinary/UnmarshalBinary round-trip mismatch")
 	}
 
 	txt, err := g.MarshalText()
@@ -478,17 +510,16 @@ func TestGuidMarshalUnmarshalRoundTrip(t *testing.T) {
 		t.Fatalf("UnmarshalText failed: %v", err)
 	}
 	if g != g3 {
-		t.Errorf("MarshalText/UnmarshalText round-trip mismatch")
+		t.Error("MarshalText/UnmarshalText round-trip mismatch")
 	}
 }
 
 func TestGuidStringLengthAndUniqueness(t *testing.T) {
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, 1000)
 	for range 1000 {
-		g := New()
-		s := g.String()
-		if len(s) != 22 {
-			t.Errorf("Guid.String() length = %d, want 22", len(s))
+		s := New().String()
+		if len(s) != GuidBase64UrlByteSize {
+			t.Errorf("Guid.String() length = %d, want %d", len(s), GuidBase64UrlByteSize)
 		}
 		if _, exists := seen[s]; exists {
 			t.Errorf("Duplicate Guid string: %q", s)
@@ -500,35 +531,30 @@ func TestGuidStringLengthAndUniqueness(t *testing.T) {
 func TestGuidEncodeBase64URLBufferSizes(t *testing.T) {
 	g := New()
 
-	if err := g.EncodeBase64URL(nil); err != ErrBufferTooSmallBase64Url {
-		t.Error("EncodeBase64URL did not return an error on undersized buffer")
+	if err := g.EncodeBase64URL(nil); !errors.Is(err, ErrBufferTooSmallBase64Url) {
+		t.Errorf("EncodeBase64URL(nil) err = %v, want %v", err, ErrBufferTooSmallBase64Url)
 	}
 
 	for bufLen := range GuidBase64UrlByteSize {
 		buf := make([]byte, bufLen)
-		if err := g.EncodeBase64URL(buf); err != ErrBufferTooSmallBase64Url {
-			t.Error("EncodeBase64URL did not return an error on undersized buffer")
+		if err := g.EncodeBase64URL(buf); !errors.Is(err, ErrBufferTooSmallBase64Url) {
+			t.Errorf("EncodeBase64URL(len=%d) err = %v, want %v", bufLen, err, ErrBufferTooSmallBase64Url)
 		}
 	}
 
+	want := g.String()
 	for bufLen := GuidBase64UrlByteSize; bufLen < GuidBase64UrlByteSize*4; bufLen++ {
 		buf := make([]byte, bufLen)
 		if err := g.EncodeBase64URL(buf); err != nil {
-			t.Error("EncodeBase64URL returned an error on properly sized buffer")
+			t.Errorf("EncodeBase64URL(len=%d) returned unexpected error: %v", bufLen, err)
 		}
-	}
-}
-
-func TestGuidParsePadding(t *testing.T) {
-	// Padding should fail
-	_, err := Parse("AAAAAAAAAAAAAAAAAAAAAA==")
-	if err == nil {
-		t.Error("Parse should fail with padding")
+		if string(buf[:GuidBase64UrlByteSize]) != want {
+			t.Errorf("EncodeBase64URL(len=%d) = %q, want %q", bufLen, buf[:GuidBase64UrlByteSize], want)
+		}
 	}
 }
 
 func TestGuidJSONMarshaling(t *testing.T) {
-	// Define the structs with the correct JSON tags inside the test.
 	type guidContainer struct {
 		ID Guid `json:"id"`
 	}
@@ -542,18 +568,14 @@ func TestGuidJSONMarshaling(t *testing.T) {
 	}
 
 	nilGuid := Nil()
-	nilGuidPtr := &nilGuid // Helper for a pointer to the Nil Guid.
+	nilGuidPtr := &nilGuid
 
-	// testCases defines the scenarios for our table-driven test.
-	testCases := []struct {
-		name         string // The name of the test case.
-		input        any    // The data to be marshalled.
-		expectedJSON string // Optional: The expected JSON output. If empty, not checked.
-		// A function to get a "clone" instance for unmarshaling.
-		// This ensures we're unmarshaling into a fresh variable.
-		getClone func() any
-		// A function to compare the original input with the unmarshalled clone.
-		isEqual func(original, clone any) bool
+	cases := []struct {
+		name         string
+		input        any
+		expectedJSON string
+		getClone     func() any
+		isEqual      func(original, clone any) bool
 	}{
 		{
 			name:     "Wrapper with non-nil Guid",
@@ -577,7 +599,6 @@ func TestGuidJSONMarshaling(t *testing.T) {
 			expectedJSON: `{"id":null}`,
 			getClone:     func() any { return &nullableGuidContainer{ID: newGuidPtr()} },
 			isEqual: func(original, clone any) bool {
-				// Both original and clone ID pointers should be nil.
 				return original.(nullableGuidContainer).ID == clone.(*nullableGuidContainer).ID
 			},
 		},
@@ -600,58 +621,25 @@ func TestGuidJSONMarshaling(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testCases {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Marshal the input data.
 			data, err := json.Marshal(tc.input)
 			if err != nil {
 				t.Fatalf("json.Marshal failed: %v", err)
 			}
-
-			// Optionally, verify the marshalled JSON output.
 			if tc.expectedJSON != "" && string(data) != tc.expectedJSON {
-				t.Fatalf("json.Marshal produced unexpected output: got %s, want %s", string(data), tc.expectedJSON)
+				t.Fatalf("json.Marshal got %s, want %s", string(data), tc.expectedJSON)
 			}
-
-			// Unmarshal the data into a new "clone" object.
 			clone := tc.getClone()
 			if err := json.Unmarshal(data, clone); err != nil {
 				t.Fatalf("json.Unmarshal failed: %v", err)
 			}
-
-			// Compare the original and the cloned object.
 			if !tc.isEqual(tc.input, clone) {
 				t.Errorf("JSON round-trip mismatch: got %+v, want %+v", clone, tc.input)
 			}
 		})
 	}
-
-	// --- Direct UnmarshalJSON Error Tests ---
-	t.Run("UnmarshalJSON error cases", func(t *testing.T) {
-		var g Guid
-
-		// Test with non-string JSON.
-		if err := g.UnmarshalJSON([]byte("123")); err == nil {
-			t.Error("UnmarshalJSON should fail on non-string JSON")
-		}
-
-		// Test with an invalid Guid string.
-		if err := g.UnmarshalJSON([]byte(`"not-a-guid"`)); err == nil {
-			t.Error("UnmarshalJSON should fail on invalid Guid string")
-		}
-
-		// Test with empty slice
-		if err := g.UnmarshalJSON([]byte{}); err == nil {
-			t.Error("UnmarshalJSON should fail on empty slice")
-		}
-		// Test with nil slice
-		if err := g.UnmarshalJSON(nil); err == nil {
-			t.Error("UnmarshalJSON should fail on nil slice")
-		}
-	})
 }
-
-var testUUID = MustParse("FBzYOSdp3VEBK7jzXPZleA")
 
 func TestJSON(t *testing.T) {
 	type S struct {
@@ -667,7 +655,7 @@ func TestJSON(t *testing.T) {
 	if err := json.Unmarshal(data, &s2); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(&s1, &s2) {
+	if s1 != s2 {
 		t.Errorf("got %#v, want %#v", s2, s1)
 	}
 }
@@ -678,8 +666,9 @@ func TestUnmarshalJSON(t *testing.T) {
 		ID2 Guid `json:"ID2,omitempty"`
 	}
 
-	testCases := map[string]struct {
+	cases := map[string]struct {
 		data           []byte
+		initial        Guid
 		expectedError  bool
 		expectedResult Guid
 	}{
@@ -690,70 +679,89 @@ func TestUnmarshalJSON(t *testing.T) {
 		},
 		"zero": {
 			data:           []byte(`{"ID1": "AAAAAAAAAAAAAAAAAAAAAA"}`),
+			initial:        testUUID,
 			expectedError:  false,
 			expectedResult: Nil(),
 		},
-		"null": {
+		"null zeroes existing Guid": {
 			data:           []byte(`{"ID1": null}`),
+			initial:        testUUID,
 			expectedError:  false,
 			expectedResult: Nil(),
 		},
-		"empty": {
+		"empty string fails without mutating": {
 			data:           []byte(`{"ID1": ""}`),
+			initial:        testUUID,
 			expectedError:  true,
-			expectedResult: Nil(),
+			expectedResult: testUUID,
 		},
-		"omitempty": {
+		"omitempty empty string fails": {
 			data:           []byte(`{"ID2": ""}`),
 			expectedError:  true,
 			expectedResult: Nil(),
 		},
-		"reject-unquoted": {
+		"reject unquoted number": {
 			data:           []byte(`{"ID1": 1234567890123456789012}`),
+			initial:        testUUID,
 			expectedError:  true,
-			expectedResult: Nil(),
+			expectedResult: testUUID,
+		},
+		"reject non-canonical padding bits": {
+			data:           []byte(`{"ID1": "AAAAAAAAAAAAAAAAAAAAAB"}`),
+			initial:        testUUID,
+			expectedError:  true,
+			expectedResult: testUUID,
 		},
 	}
 
-	for name, tc := range testCases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			var s S
+			s := S{ID1: tc.initial}
 			err := json.Unmarshal(tc.data, &s)
-			if err != nil && !tc.expectedError {
-				t.Errorf("unexpected error: got %v, want %v", err, tc.expectedError)
+			if (err != nil) != tc.expectedError {
+				t.Errorf("json.Unmarshal(%s) err = %v, expectedError = %v", tc.data, err, tc.expectedError)
 			}
-			if !reflect.DeepEqual(s.ID1, tc.expectedResult) {
+			if s.ID1 != tc.expectedResult {
 				t.Errorf("got %#v, want %#v", s.ID1, tc.expectedResult)
 			}
 		})
 	}
 
-	t.Run("UnmarshalJSON direct-call edge cases", func(t *testing.T) {
-		cases := []struct {
+	t.Run("direct-call error cases preserve existing Guid", func(t *testing.T) {
+		invalid := []struct {
 			name string
 			in   []byte
 		}{
+			{"nil slice", nil},
+			{"empty slice", []byte{}},
+			{"number", []byte("123")},
+			{"object", []byte("{}")},
+			{"invalid string", []byte(`"not-a-guid"`)},
 			{"unquoted 22-char token", []byte("1234567890123456789012")},
 			{"missing closing quote", []byte(`"AAAAAAAAAAAAAAAAAAAAAA`)},
 			{"missing opening quote", []byte(`AAAAAAAAAAAAAAAAAAAAAA"`)},
-			{"single-quoted instead of double", []byte(`'AAAAAAAAAAAAAAAAAAAAAA'`)},
-			{"extra leading byte before quote", []byte(`X"AAAAAAAAAAAAAAAAAAAAAA"`)},
-			{"extra trailing byte after quote", []byte(`"AAAAAAAAAAAAAAAAAAAAAA"X`)},
-			{"correct length, wrong delimiters", []byte(`[AAAAAAAAAAAAAAAAAAAAAA]`)},
+			{"single-quoted", []byte(`'AAAAAAAAAAAAAAAAAAAAAA'`)},
+			{"extra leading byte", []byte(`X"AAAAAAAAAAAAAAAAAAAAAA"`)},
+			{"extra trailing byte", []byte(`"AAAAAAAAAAAAAAAAAAAAAA"X`)},
+			{"wrong delimiters", []byte(`[AAAAAAAAAAAAAAAAAAAAAA]`)},
+			{"invalid char late in string", []byte(`"AAAAAAAAAAAAAAAAAAAA!!"`)},
 		}
-		for _, tc := range cases {
+		for _, tc := range invalid {
 			t.Run(tc.name, func(t *testing.T) {
-				var g Guid
+				g := testUUID
 				if err := g.UnmarshalJSON(tc.in); err == nil {
 					t.Errorf("UnmarshalJSON(%q) should have failed, got nil error", tc.in)
+				}
+				if g != testUUID {
+					t.Errorf("UnmarshalJSON(%q) mutated Guid on error: got %v, want %v", tc.in, g, testUUID)
 				}
 			})
 		}
 
-		t.Run("UnmarshalJSON direct-call valid quoted value", func(t *testing.T) {
-			var g Guid
+		t.Run("direct-call valid quoted value", func(t *testing.T) {
+			g := testUUID
 			if err := g.UnmarshalJSON([]byte(`"AAAAAAAAAAAAAAAAAAAAAA"`)); err != nil {
-				t.Errorf("UnmarshalJSON should succeed on properly quoted value: %v", err)
+				t.Errorf("UnmarshalJSON failed on valid quoted value: %v", err)
 			}
 			if g != Nil() {
 				t.Errorf("got %v, want Nil", g)
@@ -771,30 +779,28 @@ func TestFromBytes(t *testing.T) {
 	if g2 != g1 {
 		t.Errorf("FromBytes mismatch: got %v, want %v", g2, g1)
 	}
-	// Too short
-	_, err = FromBytes(g1.UUID[:15])
-	if err == nil {
-		t.Error("FromBytes should fail on short slice")
+
+	if _, err := FromBytes(g1.UUID[:15]); !errors.Is(err, ErrInvalidGuidSlice) {
+		t.Errorf("FromBytes(15 bytes) err = %v, want %v", err, ErrInvalidGuidSlice)
 	}
-	// Too long
-	long := append(g1.UUID[:], g1.UUID[:4]...)
+
+	// Excess bytes beyond 16 are ignored by contract.
+	long := append(slices.Clone(g1.UUID[:]), g1.UUID[:4]...)
 	g2, err = FromBytes(long)
 	if err != nil {
 		t.Errorf("FromBytes failed on long slice: %v", err)
 	}
 	if g2 != g1 {
-		t.Errorf("FromBytes mismatch: got %v, want %v", g2, g1)
+		t.Errorf("FromBytes mismatch on long slice: got %v, want %v", g2, g1)
 	}
 
 	b := []byte{0x7d, 0x44, 0x48, 0x40, 0x9d, 0xc0, 0x11, 0xd1, 0xb2, 0x45, 0x5f, 0xfd, 0xce, 0x74, 0xfa, 0xd2}
 	g2, err = FromBytes(b)
 	if err != nil {
-		t.Fatalf("%s", err)
+		t.Fatalf("FromBytes failed: %v", err)
 	}
-	for i := range len(g2.UUID) {
-		if b[i] != g2.UUID[i] {
-			t.Fatalf("FromBytes() got %v expected %v\n", g2.UUID[:], b)
-		}
+	if !bytes.Equal(g2.UUID[:], b) {
+		t.Fatalf("FromBytes() = %x, want %x", g2.UUID[:], b)
 	}
 }
 
@@ -803,46 +809,41 @@ func TestReader_Read(t *testing.T) {
 		if len(chunk) < 2 {
 			return len(chunk)
 		}
-		maxRun := 1
-		currentRun := 1
+		maxRun, currentRun := 1, 1
 		for i := 1; i < len(chunk); i++ {
 			if chunk[i] == chunk[i-1] {
-				// If the byte is the same as the last one, the run continues.
 				currentRun++
+				if currentRun > maxRun {
+					maxRun = currentRun
+				}
 			} else {
-				// The run was broken, so reset the current count.
 				currentRun = 1
-			}
-
-			// Update the max run if the current one is larger.
-			if currentRun > maxRun {
-				maxRun = currentRun
 			}
 		}
 		return maxRun
 	}
 
-	bufLens := []int{}
+	bufLens := make([]int, 0, 1000*512+16)
 	for range 1000 {
 		for i := range 512 {
 			bufLens = append(bufLens, i)
 		}
 	}
-	bufLens = append(bufLens, 0, 1, 8, 256, 511, 511, 511, 511, 512, 513)
+	bufLens = append(bufLens, 0, 1, 8, 256, 511, 511, 511, 511, 512, 513, 1024, 4096)
 
 	for _, bufLen := range bufLens {
 		buf := make([]byte, bufLen)
 		n, err := Reader.Read(buf)
 		if err != nil {
-			t.Fatalf("Reader.Read returned error: %v", err)
+			t.Fatalf("Reader.Read(%d) returned error: %v", bufLen, err)
 		}
 		if n != bufLen {
-			t.Errorf("Reader.Read returned n=%d, want %d", n, bufLen)
+			t.Errorf("Reader.Read(%d) returned n=%d, want %d", bufLen, n, bufLen)
 		}
-
-		const chunkLen = 6
-		if consecutiveByteCount(buf) >= chunkLen {
-			t.Errorf("Reader.Read buffer contains %d consecutive bytes\n %v", chunkLen, buf)
+		// 8 identical consecutive bytes has < 2e-9 false-positive probability across ~131 MB.
+		const maxAllowedRun = 8
+		if consecutiveByteCount(buf) >= maxAllowedRun {
+			t.Errorf("Reader.Read(%d) contains >= %d consecutive identical bytes: %x", bufLen, maxAllowedRun, buf)
 		}
 	}
 }
@@ -859,126 +860,151 @@ func TestReadFunction(t *testing.T) {
 	}
 }
 
-// TestReadConcurrent tests that concurrent calls to Read(buf) will not create identical values
+type chunkedReader struct {
+	next      byte
+	chunkSize int
+	failAfter int
+	delivered int
+	err       error
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if r.failAfter >= 0 && r.delivered >= r.failAfter {
+		return 0, r.err
+	}
+	n := min(len(p), r.chunkSize)
+	if r.failAfter >= 0 && r.delivered+n > r.failAfter {
+		n = r.failAfter - r.delivered
+	}
+	for i := range n {
+		p[i] = r.next
+		r.next++
+	}
+	r.delivered += n
+	return n, nil
+}
+
+func TestReadCustomReader(t *testing.T) {
+	orig := Reader
+	t.Cleanup(func() { Reader = orig })
+
+	t.Run("fills across short reads", func(t *testing.T) {
+		Reader = &chunkedReader{next: 1, chunkSize: 3, failAfter: -1}
+		buf := make([]byte, 16)
+		n, err := Read(buf)
+		if err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		if n != len(buf) {
+			t.Fatalf("Read returned n=%d, want %d", n, len(buf))
+		}
+		for i, b := range buf {
+			if want := byte(i + 1); b != want {
+				t.Fatalf("buf[%d] = %d, want %d", i, b, want)
+			}
+		}
+	})
+
+	t.Run("propagates error on partial read", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		Reader = &chunkedReader{next: 1, chunkSize: 4, failAfter: 6, err: wantErr}
+		buf := make([]byte, 16)
+		n, err := Read(buf)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Read err = %v, want %v", err, wantErr)
+		}
+		if n != 6 {
+			t.Fatalf("Read n = %d, want 6", n)
+		}
+	})
+
+	t.Run("returns ErrUnexpectedEOF on premature EOF", func(t *testing.T) {
+		Reader = &chunkedReader{next: 1, chunkSize: 4, failAfter: 5, err: io.EOF}
+		buf := make([]byte, 16)
+		_, err := Read(buf)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Read err = %v, want %v", err, io.ErrUnexpectedEOF)
+		}
+	})
+}
+
 func TestReadConcurrent(t *testing.T) {
-	groutines := 32
+	const (
+		goroutines = 32
+		perWorker  = 10_000
+	)
 
-	doneChan := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(groutines)
-	entropyMaps := make([]map[string]struct{}, groutines)
-	for i := range groutines {
-		entropyMaps[i] = make(map[string]struct{})
-		go func(i int) {
-			buf := make([]byte, 16)
-			for {
-				select {
-				case <-doneChan:
-					wg.Done()
-					return
-				default:
-				} //select
+	wg.Add(goroutines)
+	results := make([][][GuidByteSize]byte, goroutines)
 
-				Read(buf)
-				bufStr := string(buf)
-				_, exists := entropyMaps[i][bufStr]
-				if exists {
-					t.Error("got the same entropy twice out of the reader")
+	for i := range goroutines {
+		results[i] = make([][GuidByteSize]byte, perWorker)
+		go func(id int) {
+			defer wg.Done()
+			for j := range perWorker {
+				var buf [GuidByteSize]byte
+				n, err := Read(buf[:])
+				if err != nil || n != GuidByteSize {
+					t.Errorf("Read() = (%d, %v), want (%d, nil)", n, err, GuidByteSize)
+					return
 				}
-				entropyMaps[i][bufStr] = struct{}{}
-			} //for
+				results[id][j] = buf
+			}
 		}(i)
 	}
-
-	// Let the threads spin for a bit, then shut them down.
-	time.Sleep(time.Millisecond * 500)
-	close(doneChan)
 	wg.Wait()
 
-	totalGuids := 0
-	for _, entropy := range entropyMaps {
-		totalGuids += len(entropy)
-	}
-
-	// Compare the entropy collected and verify that no set was output twice.
-	allEntropy := make(map[string]struct{}, totalGuids)
-	for _, entropy := range entropyMaps {
-		for str := range entropy {
-			_, exists := allEntropy[str]
-			if exists {
-				t.Error("got the same entropy twice out of guid.Reader")
+	seen := make(map[[GuidByteSize]byte]struct{}, goroutines*perWorker)
+	for _, worker := range results {
+		for _, v := range worker {
+			if _, exists := seen[v]; exists {
+				t.Fatalf("got duplicate entropy from guid.Read: %x", v)
 			}
-			allEntropy[str] = struct{}{}
+			seen[v] = struct{}{}
 		}
 	}
 }
 
-// TestReadLiteConcurrent tests that concurrent calls to ReaderLite.Read(buf) will not create identical values
 func TestReadLiteConcurrent(t *testing.T) {
-	_readerLite.Read(nil) // should not panic
+	if n, err := _readerLite.Read(nil); err != nil || n != 0 {
+		t.Fatalf("_readerLite.Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
 
-	groutines := 32
-	doneChan := make(chan struct{})
+	const (
+		goroutines = 32
+		perWorker  = 10_000
+	)
 
 	var wg sync.WaitGroup
-	wg.Add(groutines)
+	wg.Add(goroutines)
+	results := make([][][GuidByteSize]byte, goroutines)
 
-	entropyMaps := make([]map[string]struct{}, groutines)
-	for i := range groutines {
-		entropyMaps[i] = make(map[string]struct{})
-		go func(i int) {
-			buf := make([]byte, 16)
-			for {
-				select {
-				case <-doneChan:
-					wg.Done()
+	for i := range goroutines {
+		results[i] = make([][GuidByteSize]byte, perWorker)
+		go func(id int) {
+			defer wg.Done()
+			for j := range perWorker {
+				var buf [GuidByteSize]byte
+				n, err := _readerLite.Read(buf[:])
+				if err != nil || n != GuidByteSize {
+					t.Errorf("_readerLite.Read() = (%d, %v), want (%d, nil)", n, err, GuidByteSize)
 					return
-				default:
-				} //select
-
-				_readerLite.Read(buf)
-				bufStr := string(buf)
-				_, exists := entropyMaps[i][bufStr]
-				if exists {
-					t.Error("got the same entropy twice out of guid.ReaderLite")
 				}
-				entropyMaps[i][bufStr] = struct{}{}
-			} //for
+				results[id][j] = buf
+			}
 		}(i)
 	}
-
-	// Let the threads spin for a bit, then shut them down.
-	time.Sleep(time.Millisecond * 500)
-	close(doneChan)
 	wg.Wait()
 
-	totalGuids := 0
-	for _, entropy := range entropyMaps {
-		totalGuids += len(entropy)
-	}
-	// Compare the entropy collected and verify that no set was output twice.
-	allEntropy := make(map[string]struct{}, totalGuids)
-	for _, entropy := range entropyMaps {
-		for str := range entropy {
-			_, exists := allEntropy[str]
-			if exists {
-				t.Error("got the same entropy twice out of the reader")
+	seen := make(map[[GuidByteSize]byte]struct{}, goroutines*perWorker)
+	for _, worker := range results {
+		for _, v := range worker {
+			if _, exists := seen[v]; exists {
+				t.Fatalf("got duplicate entropy from _readerLite.Read: %x", v)
 			}
-			allEntropy[str] = struct{}{}
+			seen[v] = struct{}{}
 		}
-	}
-}
-
-func TestDecodeBase64URL_LastByteInvalid(t *testing.T) {
-	src := make([]byte, GuidBase64UrlByteSize)
-	copy(src, "AAAAAAAAAAAAAAAAAAAA") // 20 valid chars
-	src[20] = '!'                     // invalid Base64Url
-	src[21] = '!'                     // invalid Base64Url
-
-	var g Guid
-	ok := DecodeBase64URL(g.UUID[:], src)
-	if ok {
-		t.Error("DecodeBase64URL should fail when final 2 chars are invalid")
 	}
 }
 
@@ -997,25 +1023,25 @@ func TestGuid_Compare(t *testing.T) {
 			expected: 0,
 		},
 		{
-			name:     "High 64-bit smaller (hi1 < hi2 -> returns -1)",
+			name:     "High 64-bit smaller (returns -1)",
 			g1:       Guid{UUID: [16]byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 			g2:       base,
 			expected: -1,
 		},
 		{
-			name:     "High 64-bit larger (hi1 > hi2 -> returns 1)",
+			name:     "High 64-bit larger (returns +1)",
 			g1:       Guid{UUID: [16]byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 			g2:       base,
 			expected: 1,
 		},
 		{
-			name:     "High 64-bit equal, Low 64-bit smaller (lo1 < lo2 -> returns -1)",
+			name:     "High equal, Low smaller (returns -1)",
 			g1:       Guid{UUID: [16]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 			g2:       base,
 			expected: -1,
 		},
 		{
-			name:     "High 64-bit equal, Low 64-bit larger (lo1 > lo2 -> returns 1)",
+			name:     "High equal, Low larger (returns +1)",
 			g1:       Guid{UUID: [16]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 			g2:       base,
 			expected: 1,
@@ -1032,7 +1058,7 @@ func TestGuid_Compare(t *testing.T) {
 }
 
 func TestGuidPG_Compare(t *testing.T) {
-	base := GuidPG{UUID: [16]byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}
+	base := GuidPG{Guid: Guid{UUID: [16]byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}}
 	tests := []struct {
 		name     string
 		other    GuidPG
@@ -1040,7 +1066,7 @@ func TestGuidPG_Compare(t *testing.T) {
 	}{
 		{
 			name:     "less",
-			other:    GuidPG{UUID: [16]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+			other:    GuidPG{Guid: Guid{UUID: [16]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}},
 			expected: -1,
 		},
 		{
@@ -1050,7 +1076,7 @@ func TestGuidPG_Compare(t *testing.T) {
 		},
 		{
 			name:     "greater",
-			other:    GuidPG{UUID: [16]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+			other:    GuidPG{Guid: Guid{UUID: [16]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}},
 			expected: 1,
 		},
 	}
@@ -1064,103 +1090,149 @@ func TestGuidPG_Compare(t *testing.T) {
 	}
 }
 
-func TestGuidSS_Compare(t *testing.T) {
-	order := []int{10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3}
-	base := GuidSS{}
+// sqlServerCompareOracle implements Microsoft SqlGuid.CompareTo directly on raw SQL Server bytes.
+func sqlServerCompareOracle(a, b GuidSS) int {
+	sa := a.SQLServerBytes()
+	sb := b.SQLServerBytes()
+	for _, i := range [16]int{10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3} {
+		if sa[i] < sb[i] {
+			return -1
+		}
+		if sa[i] > sb[i] {
+			return 1
+		}
+	}
+	return 0
+}
 
-	if got := base.Compare(base); got != 0 {
+func TestGuidSS_Compare(t *testing.T) {
+	// Most-significant to least-significant byte indices in RFC big-endian UUID layout.
+	rfcPriorityOrder := []int{10, 11, 12, 13, 14, 15, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0}
+
+	var zero GuidSS
+	if got := zero.Compare(zero); got != 0 {
 		t.Errorf("Compare(equal) = %d, want 0", got)
 	}
 
-	for _, index := range order {
-		t.Run(fmt.Sprintf("byte_%d", index), func(t *testing.T) {
-			greater := GuidSS{}
-			greater.Guid.UUID[index] = 1
+	// Verify strict precedence: setting a higher-priority byte to 1 must beat setting all lower-priority bytes to 0xFF.
+	for i := range len(rfcPriorityOrder) - 1 {
+		var hi, lo GuidSS
+		hi.UUID[rfcPriorityOrder[i]] = 1
+		for _, lowIdx := range rfcPriorityOrder[i+1:] {
+			lo.UUID[lowIdx] = 0xFF
+		}
+		if got := hi.Compare(lo); got != 1 {
+			t.Errorf("priority[%d] (UUID[%d]=1) vs lower bytes=0xFF: got %d, want +1", i, rfcPriorityOrder[i], got)
+		}
+		if got := lo.Compare(hi); got != -1 {
+			t.Errorf("reverse priority[%d]: got %d, want -1", i, got)
+		}
+	}
 
-			if got := base.Compare(greater); got != -1 {
-				t.Errorf("Compare() = %d, want -1", got)
-			}
-			if got := greater.Compare(base); got != 1 {
-				t.Errorf("reverse Compare() = %d, want 1", got)
-			}
-		})
+	// Cross-check random pairs (both distinct timestamps and equal timestamps to exercise low 64 bits) against oracle.
+	ts := time.Now().UnixNano()
+	for range 2000 {
+		a := newSS(ts)
+		b := newSS(ts)
+		if got, want := a.Compare(b), sqlServerCompareOracle(a, b); got != want {
+			t.Fatalf("same-ts Compare(%x, %x) = %d, oracle = %d", a.UUID, b.UUID, got, want)
+		}
+		c := GuidSS{Guid: New()}
+		d := GuidSS{Guid: New()}
+		if got, want := c.Compare(d), sqlServerCompareOracle(c, d); got != want {
+			t.Fatalf("random Compare(%x, %x) = %d, oracle = %d", c.UUID, d.UUID, got, want)
+		}
 	}
 }
 
-func TestGuidSS_LoadFromSQLServerBytes(t *testing.T) {
-	var g GuidSS
+func TestGuidSS_SQLServerBytes_RoundTrip(t *testing.T) {
 	src := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	expected := [16]byte{3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15}
+	wantUUID := [16]byte{3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15}
 
+	var g GuidSS
 	if err := g.LoadFromSQLServerBytes(src); err != nil {
 		t.Fatalf("LoadFromSQLServerBytes() unexpected error: %v", err)
 	}
-	if g.UUID != expected {
-		t.Errorf("LoadFromSQLServerBytes() = %v, want %v", g.UUID, expected)
+	if g.UUID != wantUUID {
+		t.Errorf("LoadFromSQLServerBytes() = %v, want %v", g.UUID, wantUUID)
 	}
 
-	for _, src := range [][]byte{nil, {}, make([]byte, GuidByteSize-1), make([]byte, GuidByteSize+1)} {
-		if err := g.LoadFromSQLServerBytes(src); err != ErrInvalidGuidSlice {
-			t.Errorf("LoadFromSQLServerBytes(%d bytes) error = %v, want %v", len(src), err, ErrInvalidGuidSlice)
+	gotBytes := g.SQLServerBytes()
+	if !bytes.Equal(gotBytes[:], src) {
+		t.Errorf("SQLServerBytes() = %v, want %v", gotBytes, src)
+	}
+
+	for _, bad := range [][]byte{nil, {}, make([]byte, GuidByteSize-1), make([]byte, GuidByteSize+1)} {
+		before := g
+		if err := g.LoadFromSQLServerBytes(bad); !errors.Is(err, ErrInvalidGuidSlice) {
+			t.Errorf("LoadFromSQLServerBytes(%d bytes) err = %v, want %v", len(bad), err, ErrInvalidGuidSlice)
+		}
+		if g != before {
+			t.Errorf("LoadFromSQLServerBytes(%d bytes) mutated GuidSS on error", len(bad))
 		}
 	}
 }
 
 func TestGuidSS_Compare_SQLServerOrdering(t *testing.T) {
-	values := []GuidSS{
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000000011")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000001100")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000110000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000011000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-001100000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-110000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0011-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-1100-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0011-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-1100-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0011-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-1100-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00000011-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00001100-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00110000-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("11000000-0000-0000-0000-000000000000")},
+	mustSS := func(s string) GuidSS {
+		return GuidSS{Guid: Guid{UUID: uuid.MustParse(s)}}
 	}
 
+	values := []GuidSS{
+		mustSS("00000000-0000-0000-0000-000000000011"),
+		mustSS("00000000-0000-0000-0000-000000001100"),
+		mustSS("00000000-0000-0000-0000-000000110000"),
+		mustSS("00000000-0000-0000-0000-000011000000"),
+		mustSS("00000000-0000-0000-0000-001100000000"),
+		mustSS("00000000-0000-0000-0000-110000000000"),
+		mustSS("00000000-0000-0000-0011-000000000000"),
+		mustSS("00000000-0000-0000-1100-000000000000"),
+		mustSS("00000000-0000-0011-0000-000000000000"),
+		mustSS("00000000-0000-1100-0000-000000000000"),
+		mustSS("00000000-0011-0000-0000-000000000000"),
+		mustSS("00000000-1100-0000-0000-000000000000"),
+		mustSS("00000011-0000-0000-0000-000000000000"),
+		mustSS("00001100-0000-0000-0000-000000000000"),
+		mustSS("00110000-0000-0000-0000-000000000000"),
+		mustSS("11000000-0000-0000-0000-000000000000"),
+	}
+
+	// Exact SQL Server ORDER BY / .NET SqlGuid.CompareTo ascending order.
+	// Groups 1-3 are stored little-endian in SQL Server uniqueidentifier bytes.
 	expected := []GuidSS{
-		{UUID: uuid.MustParse("00000011-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00001100-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00110000-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("11000000-0000-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0011-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-1100-0000-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0011-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-1100-0000-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0011-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-1100-000000000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000000011")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000001100")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000000110000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-000011000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-001100000000")},
-		{UUID: uuid.MustParse("00000000-0000-0000-0000-110000000000")},
+		mustSS("11000000-0000-0000-0000-000000000000"),
+		mustSS("00110000-0000-0000-0000-000000000000"),
+		mustSS("00001100-0000-0000-0000-000000000000"),
+		mustSS("00000011-0000-0000-0000-000000000000"),
+		mustSS("00000000-1100-0000-0000-000000000000"),
+		mustSS("00000000-0011-0000-0000-000000000000"),
+		mustSS("00000000-0000-1100-0000-000000000000"),
+		mustSS("00000000-0000-0011-0000-000000000000"),
+		mustSS("00000000-0000-0000-0011-000000000000"),
+		mustSS("00000000-0000-0000-1100-000000000000"),
+		mustSS("00000000-0000-0000-0000-000000000011"),
+		mustSS("00000000-0000-0000-0000-000000001100"),
+		mustSS("00000000-0000-0000-0000-000000110000"),
+		mustSS("00000000-0000-0000-0000-000011000000"),
+		mustSS("00000000-0000-0000-0000-001100000000"),
+		mustSS("00000000-0000-0000-0000-110000000000"),
+	}
+
+	// Verify expected itself agrees with the raw-byte SQL Server oracle.
+	oracleSorted := slices.Clone(values)
+	slices.SortFunc(oracleSorted, sqlServerCompareOracle)
+	if !slices.Equal(oracleSorted, expected) {
+		t.Fatalf("expected slice disagrees with SQL Server oracle:\n oracle: %v\n expect: %v", oracleSorted, expected)
 	}
 
 	for iteration := range 100 {
 		sorted := slices.Clone(values)
-
 		rand.Shuffle(len(sorted), func(i, j int) {
 			sorted[i], sorted[j] = sorted[j], sorted[i]
 		})
-
 		slices.SortFunc(sorted, GuidSS.Compare)
-
 		if !slices.Equal(sorted, expected) {
-			t.Fatalf(
-				"unexpected SQL Server ordering [iteration %d]:\n got:  %v\n want: %v",
-				iteration,
-				sorted,
-				expected,
-			)
+			t.Fatalf("unexpected SQL Server ordering [iteration %d]:\n got:  %v\n want: %v", iteration, sorted, expected)
 		}
 	}
 }
@@ -1168,30 +1240,29 @@ func TestGuidSS_Compare_SQLServerOrdering(t *testing.T) {
 func TestNewString(t *testing.T) {
 	s := NewString()
 	if len(s) != GuidBase64UrlByteSize {
-		t.Errorf("NewString() returned string of length %d, want %d", len(s), GuidBase64UrlByteSize)
+		t.Errorf("NewString() length = %d, want %d", len(s), GuidBase64UrlByteSize)
 	}
-	_, err := Parse(s)
-	if err != nil {
+	if _, err := Parse(s); err != nil {
 		t.Errorf("NewString() returned invalid Guid string: %v", err)
 	}
 }
 
 func TestSortableGuids(t *testing.T) {
 	t.Run("GuidPG", func(t *testing.T) {
-		// Test uniqueness
-		seen := make(map[Guid]bool)
-		for range 1000 {
+		// > 511 iterations ensures randUint64() crosses multiple 4088-byte cache refills.
+		const count = 2000
+		seen := make(map[Guid]struct{}, count)
+		for range count {
 			g := NewPG()
-			if seen[g.Guid] {
+			if _, dup := seen[g.Guid]; dup {
 				t.Fatalf("Duplicate PostgreSQL-compatible Guid found: %s", g)
 			}
-			seen[g.Guid] = true
+			seen[g.Guid] = struct{}{}
 		}
 
-		// Test timestamp encoding against a known value
 		gFixed := newPG(0x1122334455667788)
-		if hex.EncodeToString(gFixed.Guid.UUID[:8]) != "1122334455667788" {
-			t.Errorf("Invalid timestamp encoding in newPG")
+		if got := hex.EncodeToString(gFixed.UUID[:8]); got != "1122334455667788" {
+			t.Errorf("newPG timestamp hex = %s, want 1122334455667788", got)
 		}
 
 		ts1 := time.Now().UnixNano()
@@ -1199,47 +1270,43 @@ func TestSortableGuids(t *testing.T) {
 		g1 := newPG(ts1)
 		g2 := newPG(ts2)
 
-		if g1.Timestamp().UnixNano() != ts1 {
-			t.Errorf("GuidPG timestamp mismatch: got %d, want %d", g1.Timestamp().UnixNano(), ts1)
+		if got := g1.Timestamp().UnixNano(); got != ts1 {
+			t.Errorf("GuidPG timestamp = %d, want %d", got, ts1)
 		}
-
-		if bytes.Compare(g1.Guid.UUID[:], g2.Guid.UUID[:]) >= 0 {
-			t.Errorf("GuidPGs are not sortable. g1 should be less than g2.\ng1: %x\ng2: %x", g1.Guid.UUID, g2.Guid.UUID)
+		if g1.Compare(g2) >= 0 || bytes.Compare(g1.UUID[:], g2.UUID[:]) >= 0 {
+			t.Errorf("GuidPGs not sortable: g1=%x g2=%x", g1.UUID, g2.UUID)
 		}
 	})
 
 	t.Run("GuidSS", func(t *testing.T) {
-		// Test uniqueness
-		seen := make(map[Guid]bool)
-		for range 1000 {
+		const count = 2000
+		seen := make(map[Guid]struct{}, count)
+		for range count {
 			g := NewSS()
-			if seen[g.Guid] {
+			if _, dup := seen[g.Guid]; dup {
 				t.Fatalf("Duplicate SQL Server-compatible Guid found: %s", g)
 			}
-			seen[g.Guid] = true
+			seen[g.Guid] = struct{}{}
 		}
 
-		// Test timestamp encoding against a known value
 		gFixed := newSS(0x1122334455667788)
-		if hex := hex.EncodeToString(gFixed.Guid.UUID[8:]); hex != "7788112233445566" {
-			t.Errorf("Invalid timestamp encoding in newSS: %s", hex)
+		if got := hex.EncodeToString(gFixed.UUID[8:]); got != "7788112233445566" {
+			t.Errorf("newSS timestamp hex = %s, want 7788112233445566", got)
 		}
 
 		ts1 := int64(0x0000ffffffffffff)
 		ts2 := int64(0x0001000000000000)
 
-		gNow1 := newSS(ts1)
-		if gNow1.Timestamp().UnixNano() != ts1 {
-			t.Errorf("GuidSS timestamp mismatch: got %d, want %d", gNow1.Timestamp().UnixNano(), ts1)
+		g1 := newSS(ts1)
+		if got := g1.Timestamp().UnixNano(); got != ts1 {
+			t.Errorf("GuidSS timestamp = %d, want %d", got, ts1)
 		}
-
-		gNow2 := newSS(ts2)
-		if gNow1.Compare(gNow2) >= 0 {
-			t.Errorf("GuidSS timestamps are not sortable. gNow1 should be less than gNow2.\ng1: %x\ng2: %x", gNow1.Guid, gNow2.Guid)
+		g2 := newSS(ts2)
+		if g1.Compare(g2) >= 0 {
+			t.Errorf("GuidSS timestamps not sortable: g1=%x g2=%x", g1.UUID, g2.UUID)
 		}
 	})
 
-	// Check for immediate collision between the two types
 	t.Run("CollisionCheck", func(t *testing.T) {
 		if NewPG().Guid == NewSS().Guid {
 			t.Error("NewPG() and NewSS() produced the same Guid")
@@ -1248,11 +1315,10 @@ func TestSortableGuids(t *testing.T) {
 }
 
 func TestNewLastByteIsRandom(t *testing.T) {
-	lastBytes := make(map[byte]struct{})
+	lastBytes := make(map[byte]struct{}, 256)
 	for range 1000 {
 		lastBytes[New().UUID[GuidByteSize-1]] = struct{}{}
 	}
-
 	if len(lastBytes) < 128 {
 		t.Fatalf("New() produced only %d distinct last-byte values", len(lastBytes))
 	}
@@ -1260,18 +1326,19 @@ func TestNewLastByteIsRandom(t *testing.T) {
 
 func TestCachePoolGetPut(t *testing.T) {
 	for range 10 {
-		guidCacheRef := guidCachePool.Get().(*guidCache)
-		guidCachePool.Put(guidCacheRef)
+		ci := guidCachePool.Get()
+		_ = ci.(*guidCache)
+		guidCachePool.Put(ci)
 	}
 }
 
 func TestNew_ConcurrentPoolExhaustion(t *testing.T) {
-	const numGoroutines = 100
-	const opsPerRoutine = 10_000
+	const (
+		numGoroutines = 100
+		opsPerRoutine = 10_000
+		totalGuids    = numGoroutines * opsPerRoutine
+	)
 
-	totalGuids := numGoroutines * opsPerRoutine
-
-	// Pre-allocate local slices per worker to avoid mutex contention during generation
 	results := make([][]Guid, numGoroutines)
 	for i := range results {
 		results[i] = make([]Guid, opsPerRoutine)
@@ -1280,7 +1347,6 @@ func TestNew_ConcurrentPoolExhaustion(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
-	// Background worker repeatedly forces GC to clear sync.Pool caches
 	stopGC := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(1 * time.Millisecond)
@@ -1295,7 +1361,6 @@ func TestNew_ConcurrentPoolExhaustion(t *testing.T) {
 		}
 	}()
 
-	// Generate GUIDs concurrently
 	for workerID := range numGoroutines {
 		go func(id int) {
 			defer wg.Done()
@@ -1308,12 +1373,11 @@ func TestNew_ConcurrentPoolExhaustion(t *testing.T) {
 	wg.Wait()
 	close(stopGC)
 
-	// Validate non-nil and uniqueness post-execution
 	seen := make(map[Guid]struct{}, totalGuids)
 	for _, workerGuids := range results {
 		for _, g := range workerGuids {
 			if g == Nil() {
-				t.Errorf("New() returned Nil Guid during pool exhaustion stress")
+				t.Error("New() returned Nil Guid during pool exhaustion stress")
 			}
 			if _, exists := seen[g]; exists {
 				t.Fatalf("Duplicate GUID detected under concurrent pool exhaustion: %s", g)
@@ -1324,46 +1388,40 @@ func TestNew_ConcurrentPoolExhaustion(t *testing.T) {
 }
 
 func FuzzParse(f *testing.F) {
-	// Add some valid and invalid seed cases
-	f.Add("AAAAAAAAAAAAAAAAAAAAAA")   // valid (Nil)
-	f.Add("_____________________w")   // valid
-	f.Add("not-a-guid")               // invalid
-	f.Add("")                         // invalid
-	f.Add("AAAAAAAAAAAAAAAAAAAAAA==") // invalid (with padding)
-	f.Add("1234567890123456789012")   // invalid (wrong chars)
-	f.Add("!@#$%^&*()_+{}|")          // invalid (wrong chars, wrong length)
-	f.Add("こんaにちは世ち")                 // unicode with len=22
+	f.Add("AAAAAAAAAAAAAAAAAAAAAA")
+	f.Add("_____________________w")
+	f.Add("AAAAAAAAAAAAAAAAAAAAAB")
+	f.Add("not-a-guid")
+	f.Add("")
+	f.Add("AAAAAAAAAAAAAAAAAAAAAA==")
+	f.Add("1234567890123456789012")
+	f.Add("!@#$%^&*()_+{}|")
+	f.Add("こんaにちは世ち")
 
 	f.Fuzz(func(t *testing.T, s string) {
 		g, err := Parse(s)
 		if err != nil {
-			// If Parse fails, that's fine for invalid input
 			return
 		}
-		// If Parse succeeds, the string must be 22 chars and must round-trip
 		if len(s) != GuidBase64UrlByteSize {
-			t.Errorf("Parse succeeded for string of wrong length: %q", s)
+			t.Errorf("Parse succeeded for wrong length: %q", s)
 		}
-		// Round-trip: g.String() should equal s (case for valid input)
-		s2 := g.String()
-		g2, err2 := Parse(s2)
-		if err2 != nil {
-			t.Errorf("Parse failed on round-trip string: %q", s2)
-		}
-		if g != g2 {
-			t.Errorf("Round-trip mismatch: got %v, want %v", g2, g)
+		if s2 := g.String(); s2 != s {
+			t.Errorf("Canonical round-trip mismatch: Parse(%q).String() = %q", s, s2)
 		}
 	})
 }
 
 func FuzzParseBytes(f *testing.F) {
-	f.Add([]byte("AAAAAAAAAAAAAAAAAAAAAA"))   // valid
-	f.Add([]byte("not-a-guid"))               // invalid
-	f.Add([]byte(""))                         // invalid
-	f.Add([]byte("AAAAAAAAAAAAAAAAAAAAAA==")) // invalid
-	f.Add([]byte("1234567890123456789012"))   // invalid
-	f.Add([]byte("!@#$%^&*()_+{}|"))          // invalid
-	f.Add([]byte("こんaにちは世ち"))                 // unicode
+	f.Add([]byte("AAAAAAAAAAAAAAAAAAAAAA"))
+	f.Add([]byte("_____________________w"))
+	f.Add([]byte("AAAAAAAAAAAAAAAAAAAAAB"))
+	f.Add([]byte("not-a-guid"))
+	f.Add([]byte(""))
+	f.Add([]byte("AAAAAAAAAAAAAAAAAAAAAA=="))
+	f.Add([]byte("1234567890123456789012"))
+	f.Add([]byte("!@#$%^&*()_+{}|"))
+	f.Add([]byte("こんaにちは世ち"))
 
 	f.Fuzz(func(t *testing.T, b []byte) {
 		g, err := ParseBytes(b)
@@ -1371,29 +1429,20 @@ func FuzzParseBytes(f *testing.F) {
 			return
 		}
 		if len(b) != GuidBase64UrlByteSize {
-			t.Errorf("ParseBytes succeeded for slice of wrong length: %q", b)
+			t.Errorf("ParseBytes succeeded for wrong length: %q", b)
 		}
-		s := g.String()
-		g2, err2 := Parse(s)
-		if err2 != nil {
-			t.Errorf("Parse failed on round-trip string: %q", s)
-		}
-		if g != g2 {
-			t.Errorf("Round-trip mismatch: got %v, want %v", g2, g)
+		if s := g.String(); s != string(b) {
+			t.Errorf("Canonical round-trip mismatch: ParseBytes(%q).String() = %q", b, s)
 		}
 	})
 }
 
 func TestMustParse_Panic(t *testing.T) {
 	defer func() {
-		r := recover()
-		if r == nil {
-			t.Errorf("MustParse() did not panic on invalid input")
+		if r := recover(); r == nil {
+			t.Error("MustParse() did not panic on invalid input")
 		}
 	}()
-
-	// Passing an invalid Base64Url string triggers Parse() to return an error,
-	// which causes MustParse() to hit the panic branch.
 	_ = MustParse("FBzYOSdp3VEBK7jzXP#leA")
 }
 
@@ -1404,11 +1453,11 @@ func TestStaticError_Error(t *testing.T) {
 	}{
 		{
 			err:      ErrInvalidBase64UrlGuidEncoding,
-			expected: "invalid Base64Url Guid encoding (invalid characters, or length != 22)",
+			expected: "invalid Base64Url Guid encoding (invalid characters, non-zero padding bits, or length != 22)",
 		},
 		{
 			err:      ErrInvalidGuidSlice,
-			expected: "invalid Guid slice (length < 16 bytes)",
+			expected: "invalid Guid slice (length != 16 bytes)",
 		},
 		{
 			err:      ErrBufferTooSmallBase64Url,
@@ -1436,9 +1485,10 @@ func ExampleNew() {
 
 func ExampleGuid_String() {
 	// g is a 16-byte Guid represented as a hex string "0123456789abcdef1032547698badcfe"
-	var g Guid = Guid{UUID: [16]byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe}}
+	g := Guid{UUID: [16]byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe}}
 	fmt.Println(g)      // calls g.String(), which returns the Base64Url encoded string
 	fmt.Println(g.UUID) // calls g.UUID.String(), which returns the standard UUID string representation
-	// Output: ASNFZ4mrze8QMlR2mLrc_g
+	// Output:
+	// ASNFZ4mrze8QMlR2mLrc_g
 	// 01234567-89ab-cdef-1032-547698badcfe
 }

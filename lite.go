@@ -1,6 +1,9 @@
+//go:build go1.27
+
 package guid
 
 import (
+	cryptoRand "crypto/rand"
 	"io"
 	mathRandv2 "math/rand/v2"
 	"sync"
@@ -15,7 +18,7 @@ var _readerLite readerLite = readerLite{}
 // ReaderLite is a high-throughput source of cryptographically secure random bytes.
 // It uses ChaCha8 cryptographically strong prng from "math/rand/v2".
 // Each pooled instance is seeded with a 256-bit key from "crypto/rand".
-// ReaderLite is automatically reseeded every 1024 bytes (key erasure).
+// ReaderLite is automatically ratcheted every 1024 bytes (key erasure).
 // https://pkg.go.dev/internal/chacha8rand
 // https://github.com/C2SP/C2SP/blob/main/chacha8rand.md
 // https://go.dev/blog/chacha8rand#the-chacha8rand-generator
@@ -31,10 +34,10 @@ var liteRandPool = sync.Pool{
 }
 
 // newLiteRandGenerator creates and seeds a new mathRandv2.ChaCha8 PRNG.
-// The seed is obtained from the package's primary cryptographically secure reader (_reader).
+// The seed is obtained directly from crypto/rand.
 func newLiteRandGenerator() *mathRandv2.ChaCha8 {
 	var seed [32]byte
-	_reader.Read(seed[:])
+	cryptoRand.Read(seed[:])
 	return mathRandv2.NewChaCha8(seed)
 }
 
@@ -50,8 +53,8 @@ func (r readerLite) Read(b []byte) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	chacha8Ptr := liteRandPool.Get().(*mathRandv2.ChaCha8)
-	chacha8Ptr.Read(b) //chacha8.Read reads exactly len(p) bytes into p. It always returns len(p) and a nil error.
-	liteRandPool.Put(chacha8Ptr)
+	ci := liteRandPool.Get()
+	ci.(*mathRandv2.ChaCha8).Read(b) // ChaCha8.Read always fills b entirely and returns len(b), nil.
+	liteRandPool.Put(ci)
 	return n, nil
 }

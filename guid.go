@@ -1,14 +1,16 @@
-// Package guid provides fast, efficient, cryptographically secure 128-bit GUID generation and manipulation.
-// It supports Base64Url encoding/decoding, sequential sortable GUIDs (for PostgreSQL and SQL Server), and is optimized for performance.
-// It includes a high-throughput, drop-in replacement for crypto/rand.Reader for generating secure random bytes.
+//go:build go1.27
+
+// Package guid provides fast 128-bit GUID generation and manipulation backed by crypto/rand.
+// It supports canonical Base64Url encoding/decoding, sequential sortable GUIDs (for PostgreSQL
+// and SQL Server), and a pooled io.Reader backed by crypto/rand.
 package guid
 
 import (
+	"cmp"
 	cryptoRand "crypto/rand"
 	"encoding"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -24,43 +26,44 @@ import (
 //==============================================
 
 const (
-	GuidByteSize          = 16                           // Size of a Guid in bytes
-	guidsPerCache         = 256 - 1                      // 256-1 Guids per cache to stay under 4096 bytes - do not change this value
-	guidCacheByteSize     = GuidByteSize * guidsPerCache // 4096-16=4080 bytes per cache (16*255)
-	GuidBase64UrlByteSize = 22                           // Base64Url encoding of a Guid is 22 characters
+	GuidByteSize           = 16         // Size of a Guid in bytes.
+	GuidBase64UrlByteSize  = 22         // Base64Url encoding of a Guid is 22 characters.
+	guidCacheByteSize      = 1024*4 - 8 // 4088 bytes; with 8-byte offset, fits in a single 4096-byte size class on 64-bit.
+	maxBytesToFillViaCache = 512        // Larger reads bypass the cache and go straight to crypto/rand.
 )
 
-const (
-	base64UrlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" // Base64Url alphabet used for encoding
-)
+const base64UrlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
-// Ensure that the constants are not changed without thought.
-var _ [0]struct{} = [guidsPerCache - 255]struct{}{}
-var _ [0]struct{} = [guidCacheByteSize - 4080]struct{}{}
-var _ [0]struct{} = [unsafe.Sizeof(uuid.UUID{}) - GuidByteSize]struct{}{}
+// Compile-time invariants.
+var (
+	_ [0]struct{} = [guidCacheByteSize - 4088]struct{}{}
+	_ [0]struct{} = [maxBytesToFillViaCache - 512]struct{}{}
+	_ [guidCacheByteSize - maxBytesToFillViaCache]struct{}
+	_ [GuidByteSize]byte = uuid.UUID{} // Verifies uuid.UUID has exact underlying type [16]byte.
+)
 
 //==============================================
 // Errors and Variables
 //==============================================
 
-var (
-	// Reader is a global, shared instance of a cryptographically secure random number generator. It is safe for concurrent use.
-	Reader reader = _reader
-)
+// Reader is a global, shared random byte reader backed by a per-P sync.Pool buffer filled from crypto/rand.
+// It is safe for concurrent use.
+var Reader io.Reader = reader{}
 
 type staticError string
 
 func (err staticError) Error() string { return string(err) } // err is already a string
 
 const (
-	// ErrInvalidBase64UrlGuidEncoding is returned when a Base64Url string does not represent a valid Guid.
-	ErrInvalidBase64UrlGuidEncoding = staticError("invalid Base64Url Guid encoding (invalid characters, or length != 22)")
+	// ErrInvalidBase64UrlGuidEncoding is returned when a Base64Url string does not represent a valid canonical Guid.
+	ErrInvalidBase64UrlGuidEncoding = staticError("invalid Base64Url Guid encoding (invalid characters, non-zero padding bits, or length != 22)")
 
-	// ErrInvalidGuidSlice is returned when a byte slice cannot represent a valid Guid (length < 16 bytes).
-	ErrInvalidGuidSlice = staticError("invalid Guid slice (length < 16 bytes)")
+	// ErrInvalidGuidSlice is returned when a byte slice has an invalid length for a Guid.
+	ErrInvalidGuidSlice = staticError("invalid Guid slice (length != 16 bytes)")
 
-	// ErrBufferTooSmallBase64Url is returned when a destination slice is too small to receive the text-encoded Guid.
+	// ErrBufferTooSmallBase64Url is returned when a destination slice is too small to receive a Base64Url-encoded Guid.
 	ErrBufferTooSmallBase64Url = staticError("buffer is too small (length < 22 bytes)")
+	errInvalidJSONGuid         = staticError("guid: cannot unmarshal JSON value into a Guid")
 )
 
 //==============================================
@@ -71,459 +74,398 @@ var (
 	_ fmt.Stringer               = Guid{}
 	_ encoding.TextMarshaler     = Guid{}
 	_ encoding.TextUnmarshaler   = &Guid{}
+	_ encoding.TextAppender      = Guid{}
 	_ encoding.BinaryMarshaler   = Guid{}
 	_ encoding.BinaryUnmarshaler = &Guid{}
-	_ encoding.TextAppender      = Guid{}
-	_ io.Reader                  = reader{}
+	_ encoding.BinaryAppender    = Guid{}
 	_ json.Marshaler             = Guid{}
 	_ json.Unmarshaler           = &Guid{}
+	_ io.Reader                  = reader{}
 )
 
 //==============================================
 // Types
 //==============================================
 
-// Guid is a 16-byte (128-bit) cryptographically random value.
+// Guid is a 16-byte (128-bit) random value.
 type Guid struct {
 	UUID uuid.UUID
 }
 
-// GuidPG is a 16-byte (128-bit) PostgreSQL sortable Guid formed as [8-byte time.Now() timestamp][8 random bytes]
-// GuidPG is optimized for use as a PostgreSQL index key.
+// GuidPG is a 16-byte (128-bit) PostgreSQL sortable Guid formed as
+// [8-byte big-endian Unix nanosecond timestamp][8 random bytes].
+// It is optimized for PostgreSQL B-tree index keys.
 type GuidPG struct {
 	Guid // embedded
 }
 
-// GuidSS is a 16-byte (128-bit) SQL Server sortable Guid formed as [8 random bytes][8 bytes of SQL Server ordered time.Now() timestamp]
-// GuidSS is optimized for use as a SQL Server index or clustered key.
+// GuidSS is a 16-byte (128-bit) SQL Server sortable Guid formed as
+// [8 random bytes][8 bytes of SQL Server ordered Unix nanosecond timestamp].
+// It is optimized for SQL Server clustered keys.
 type GuidSS struct {
 	Guid // embedded
 }
 
 type reader struct{} // implements io.Reader interface
-var _reader reader = reader{}
 
 //==============================================
-// Private Types
+// Private Types & Cache
 //==============================================
 
-// guidCache holds a 4080-byte buffer and an offset for Guid allocation.
+// guidCache holds a 4088-byte buffer and byte offset (4096 bytes total on 64-bit).
 type guidCache struct {
-	buffer [guidsPerCache]uuid.UUID
-	index  int
+	buffer [guidCacheByteSize]byte
+	offset int
 }
 
-// eface is a struct that represents the internal representation of an interface{} in Go.
-type eface struct {
-	_type unsafe.Pointer
-	data  unsafe.Pointer
+// refill repopulates the entire cache buffer from crypto/rand.
+// Marked noinline to keep the refill out of the hot-path I-cache.
+//
+//go:noinline
+func (c *guidCache) refill() {
+	cryptoRand.Read(c.buffer[:])
+}
+
+var guidCachePool = sync.Pool{
+	New: func() any {
+		return &guidCache{offset: guidCacheByteSize}
+	},
+}
+
+// randUint64 draws 8 random bytes from guidCachePool.
+func randUint64() uint64 {
+	ci := guidCachePool.Get()
+	c := ci.(*guidCache)
+
+	offset := c.offset
+	if uint(offset) > guidCacheByteSize-8 {
+		c.refill()
+		offset = 0
+	}
+
+	v := binary.LittleEndian.Uint64(c.buffer[offset : offset+8])
+	//clear(c.buffer[offset : offset+8])
+	c.offset = offset + 8
+
+	guidCachePool.Put(ci)
+	return v
 }
 
 //==============================================
-// Guid Extension Methods
+// Guid Methods
 //==============================================
 
-// Compare compares the Guid with another Guid (big-endian byte order).
-// Returns -1 if g < other, 0 if g == other, and 1 if g > other.
+// Compare compares g with other in big-endian byte order.
+// Returns -1 if g < other, 0 if g == other, and +1 if g > other.
 func (g Guid) Compare(other Guid) int {
-	hi1 := binary.BigEndian.Uint64(g.UUID[:8])
-	hi2 := binary.BigEndian.Uint64(other.UUID[:8])
-
-	if hi1 != hi2 {
-		if hi1 < hi2 {
-			return -1
-		}
-		return 1
+	if c := cmp.Compare(binary.BigEndian.Uint64(g.UUID[:8]), binary.BigEndian.Uint64(other.UUID[:8])); c != 0 {
+		return c
 	}
-
-	lo1 := binary.BigEndian.Uint64(g.UUID[8:])
-	lo2 := binary.BigEndian.Uint64(other.UUID[8:])
-
-	if lo1 < lo2 {
-		return -1
-	}
-	if lo1 > lo2 {
-		return 1
-	}
-	return 0
+	return cmp.Compare(binary.BigEndian.Uint64(g.UUID[8:]), binary.BigEndian.Uint64(other.UUID[8:]))
 }
 
-// MarshalBinary implements the encoding.BinaryMarshaler interface for Guid.
-func (guid Guid) MarshalBinary() (data []byte, err error) {
-	return guid.UUID[:], nil // value receiver creates a copy, so it's safe to return the slice directly.
+// MarshalBinary implements encoding.BinaryMarshaler.
+func (g Guid) MarshalBinary() ([]byte, error) {
+	return g.UUID[:], nil // Value receiver creates an independent copy safe to slice.
 }
 
-// UnmarshalBinary implements the encoding.BinaryUnmarshaler interface for Guid.
-func (guid *Guid) UnmarshalBinary(data []byte) error {
-	if len(data) < GuidByteSize {
+// AppendBinary implements encoding.BinaryAppender.
+func (g Guid) AppendBinary(b []byte) ([]byte, error) {
+	return append(b, g.UUID[:]...), nil
+}
+
+// UnmarshalBinary implements encoding.BinaryUnmarshaler.
+// Requires data to be exactly 16 bytes.
+func (g *Guid) UnmarshalBinary(data []byte) error {
+	if len(data) != GuidByteSize {
 		return ErrInvalidGuidSlice
 	}
-	copy(guid.UUID[:], data)
+	copy(g.UUID[:], data)
 	return nil
 }
 
+// MarshalText implements encoding.TextMarshaler.
+func (g Guid) MarshalText() ([]byte, error) {
+	buf := make([]byte, GuidBase64UrlByteSize)
+	g.encodeBase64URL(buf)
+	return buf, nil
+}
+
+// AppendText implements encoding.TextAppender.
+func (g Guid) AppendText(b []byte) ([]byte, error) {
+	n := len(b)
+	b = slices.Grow(b, GuidBase64UrlByteSize)[:n+GuidBase64UrlByteSize]
+	g.encodeBase64URL(b[n:])
+	return b, nil
+}
+
 // UnmarshalText implements encoding.TextUnmarshaler.
-func (guid *Guid) UnmarshalText(data []byte) error {
-	if ok := DecodeBase64URL(guid.UUID[:], data); !ok {
+// Requires data to be exactly 22 valid canonical Base64Url bytes.
+// Leaves g unmodified on error.
+func (g *Guid) UnmarshalText(data []byte) error {
+	if len(data) != GuidBase64UrlByteSize || !DecodeBase64URL(g.UUID[:], data) {
 		return ErrInvalidBase64UrlGuidEncoding
 	}
 	return nil
 }
 
-// MarshalText implements encoding.TextMarshaler.
-func (guid Guid) MarshalText() ([]byte, error) {
-	buffer := make([]byte, GuidBase64UrlByteSize)
-	guid.encodeBase64URL(buffer)
-	return buffer, nil
-}
-
-// MarshalJSON implements the json.Marshaler interface.
-// It marshals the Guid to its Base64Url string representation.
+// MarshalJSON implements json.Marshaler, encoding g as a Base64Url JSON string.
 func (g Guid) MarshalJSON() ([]byte, error) {
-	gStringWithQuotes := make([]byte, GuidBase64UrlByteSize+2)
-	gStringWithQuotes[1+GuidBase64UrlByteSize], gStringWithQuotes[0] = '"', '"'
-	g.encodeBase64URL(gStringWithQuotes[1 : 1+GuidBase64UrlByteSize])
-	return gStringWithQuotes, nil
+	buf := make([]byte, GuidBase64UrlByteSize+2)
+	buf[GuidBase64UrlByteSize+1], buf[0] = '"', '"'
+	g.encodeBase64URL(buf[1 : 1+GuidBase64UrlByteSize])
+	return buf, nil
 }
 
-// UnmarshalJSON implements the json.Unmarshaler interface.
-// It unmarshals a JSON string into a Guid.
+// UnmarshalJSON implements json.Unmarshaler.
+// Unmarshaling JSON null sets *g to the zero Guid. Leaves g unmodified on error.
 func (g *Guid) UnmarshalJSON(data []byte) error {
-	if len(data) == 4 && data[0] == 'n' && data[1] == 'u' && data[2] == 'l' && data[3] == 'l' {
+	if string(data) == "null" {
 		*g = Guid{}
-		return nil // valid null Guid
+		return nil
 	}
 
-	if len(data) != (GuidBase64UrlByteSize+2) ||
+	if len(data) != GuidBase64UrlByteSize+2 ||
 		data[0] != '"' ||
 		data[GuidBase64UrlByteSize+1] != '"' ||
 		!DecodeBase64URL(g.UUID[:], data[1:1+GuidBase64UrlByteSize]) {
-		return errors.New("guid: cannot unmarshal JSON string [" + string(data) + "] into a Guid")
+		return errInvalidJSONGuid
 	}
 	return nil
 }
 
-// String returns a Base64Url-encoded string representation of the Guid.
-func (guid Guid) String() string {
-	buffer := make([]byte, GuidBase64UrlByteSize)
-	guid.encodeBase64URL(buffer)
-	return unsafe.String(&buffer[0], GuidBase64UrlByteSize)
-
-	// Is it "safe" to use unsafe.String() here? Yes.
-	// buffer will be allocated on the heap, and will not be gc'ed until string is alive.
-	// This is the same approach that Golang uses in "strings.Clone()" [https://pkg.go.dev/strings#Clone],
-	// which calls internal "stringslite.Clone()":
-	// https://cs.opensource.google/go/go/+/refs/tags/go1.27.1:src/internal/stringslite/strings.go;l=115
-	/* stringslite.Clone():
-		func Clone(s string) string {
-		if len(s) == 0 {
-			return ""
-		}
-		b := make([]byte, len(s))
-		copy(b, s)
-		return unsafe.String(&b[0], len(b))
-	}*/
+// String returns the canonical 22-character Base64Url string representation of g.
+func (g Guid) String() string {
+	buf := make([]byte, GuidBase64UrlByteSize)
+	g.encodeBase64URL(buf)
+	// Safe: buf is a fresh heap allocation that is never mutated or referenced after return.
+	return unsafe.String(&buf[0], GuidBase64UrlByteSize)
 }
 
-// AppendText implements the encoding.TextAppender interface.
-func (guid Guid) AppendText(b []byte) ([]byte, error) {
-	n := len(b)
-	b = slices.Grow(b, GuidBase64UrlByteSize)[:n+GuidBase64UrlByteSize]
-	guid.encodeBase64URL(b[n:])
-	return b, nil
-}
-
-// EncodeBase64URL encodes the Guid into the provided dst as Base64Url.
-func (guid Guid) EncodeBase64URL(dst []byte) error {
+// EncodeBase64URL encodes g into dst as a 22-byte Base64Url sequence.
+func (g Guid) EncodeBase64URL(dst []byte) error {
 	if len(dst) < GuidBase64UrlByteSize {
 		return ErrBufferTooSmallBase64Url
 	}
-	guid.encodeBase64URL(dst)
+	g.encodeBase64URL(dst)
 	return nil
 }
 
-// Helper function to pack 4 characters into one 32-bit integer (Little-Endian)
-//
-//go:inline
+// encode4 packs the top 24 bits of val (bits 31..8) into 4 Base64Url ASCII bytes
+// laid out in little-endian order for direct PutUint32/PutUint64 writes.
 func encode4(val uint32) uint32 {
-	c0 := uint32(base64UrlAlphabet[val>>18])
-	c1 := uint32(base64UrlAlphabet[val>>12&0x3F])
-	c2 := uint32(base64UrlAlphabet[val>>6&0x3F])
-	c3 := uint32(base64UrlAlphabet[val&0x3F])
+	c0 := uint32(base64UrlAlphabet[val>>26])
+	c1 := uint32(base64UrlAlphabet[(val>>20)&0x3F])
+	c2 := uint32(base64UrlAlphabet[(val>>14)&0x3F])
+	c3 := uint32(base64UrlAlphabet[(val>>8)&0x3F])
 	return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
 }
 
-// private - panics on undersized buffer or nil guid
-func (guid *Guid) encodeBase64URL(dst []byte) {
-	// Bounds Check Elimination (BCE) for the entire output slice
-	_ = dst[21]
-	u := guid.UUID[:]
-	b15 := u[15]
+// encodeBase64URL encodes g into dst[:22]. Caller must ensure len(dst) >= 22.
+func (g *Guid) encodeBase64URL(dst []byte) {
+	_ = dst[GuidBase64UrlByteSize-1] // BCE for all dst writes
 
-	// Unroll 5 iterations: Load 4 bytes at once, shift right by 8 to get 3-byte payload
+	hi := binary.BigEndian.Uint64(g.UUID[0:8])
+	lo := binary.BigEndian.Uint64(g.UUID[8:16])
 
-	// Offset 0
-	v := binary.BigEndian.Uint32(u[0:4]) >> 8
-	binary.LittleEndian.PutUint32(dst[0:], encode4(v))
+	// Bytes 0..5 -> chars 0..7
+	w0 := uint64(encode4(uint32(hi>>32))) | (uint64(encode4(uint32(hi>>8))) << 32)
+	binary.LittleEndian.PutUint64(dst[0:8], w0)
 
-	// Offset 3
-	v = binary.BigEndian.Uint32(u[3:7]) >> 8
-	binary.LittleEndian.PutUint32(dst[4:], encode4(v))
+	// Bytes 6..11 -> chars 8..15
+	w1 := uint64(encode4(uint32(hi)<<16|uint32(lo>>48))) | (uint64(encode4(uint32(lo>>24))) << 32)
+	binary.LittleEndian.PutUint64(dst[8:16], w1)
 
-	// Offset 6
-	v = binary.BigEndian.Uint32(u[6:10]) >> 8
-	binary.LittleEndian.PutUint32(dst[8:], encode4(v))
+	// Bytes 12..14 -> chars 16..19
+	binary.LittleEndian.PutUint32(dst[16:20], encode4(uint32(lo)))
 
-	// Offset 9
-	v = binary.BigEndian.Uint32(u[9:13]) >> 8
-	binary.LittleEndian.PutUint32(dst[12:], encode4(v))
-
-	// Offset 12 (bytes 12, 13, 14, 15 - slice upper bound 16 is safe)
-	v = binary.BigEndian.Uint32(u[12:16]) >> 8
-	binary.LittleEndian.PutUint32(dst[16:], encode4(v))
-
-	// Final 16th byte (byte 15) -> 2 output characters (dst[20] and dst[21])
-	dst[20] = base64UrlAlphabet[b15>>2]
-	dst[21] = base64UrlAlphabet[(b15&0x03)<<4]
+	// Byte 15 -> chars 20..21
+	b15 := byte(lo)
+	w2 := uint16(base64UrlAlphabet[b15>>2]) | (uint16(base64UrlAlphabet[(b15&0x03)<<4]) << 8)
+	binary.LittleEndian.PutUint16(dst[20:22], w2)
 }
 
 //==============================================
-// reader Extension Methods
+// reader Methods
 //==============================================
 
-// Read fills b with cryptographically secure random bytes.
-// It always fills b entirely, and returns len(b) and nil error.
-// guid.Read() is up to 7x faster than crypto/rand.Read() for small slices.
-// if b is > 512 bytes, it simply calls crypto/rand.Read().
+// Read fills b with random bytes sourced from crypto/rand via a per-P sync.Pool cache.
+// For len(b) > 512, Read delegates directly to crypto/rand.Read.
+// Performance is Nx faster than crypto/rand.Read for small slices.
 func (r reader) Read(b []byte) (int, error) {
-	const MaxBytesToFillViaGuids = 512
 	n := len(b)
-
 	if n == 0 {
 		return 0, nil
 	}
-
-	if n > MaxBytesToFillViaGuids {
+	if n > maxBytesToFillViaCache {
 		return cryptoRand.Read(b)
 	}
 
-	guidCacheRefInterface := guidCachePool.Get()
-	guidCacheRef := (*guidCache)((*eface)(unsafe.Pointer(&guidCacheRefInterface)).data)
-	offset := guidCacheRef.index * GuidByteSize
+	ci := guidCachePool.Get()
+	c := ci.(*guidCache)
 
-	// Round up the offset consumption to the nearest 16-byte boundary
-	alignedN := (n + GuidByteSize - 1) &^ (GuidByteSize - 1)
-
-	// Reinterpret the contiguous array memory as a byte slice
-	bufferAsByteSlice := unsafe.Slice((*byte)(unsafe.Pointer(&guidCacheRef.buffer)), guidCacheByteSize)
-
-	// Refill if the aligned chunk exceeds remaining capacity
-	if offset+alignedN > guidCacheByteSize {
-		cryptoRand.Read(bufferAsByteSlice)
+	offset := c.offset
+	if uint(offset) > uint(guidCacheByteSize-n) {
+		c.refill()
 		offset = 0
 	}
 
-	copy(b, bufferAsByteSlice[offset:offset+n])
+	copy(b, c.buffer[offset:offset+n])
+	//clear(c.buffer[offset : offset+n])
+	c.offset = offset + n
 
-	// Advance offset by 'alignedN' to keep the NEXT read 16-byte aligned
-	guidCacheRef.index = (offset + alignedN) >> 4
-
-	guidCachePool.Put(guidCacheRefInterface)
+	guidCachePool.Put(ci)
 	return n, nil
-} //func (r reader) Read
-
-//==============================================
-// GuidPG Extension Methods
-//==============================================
-
-// Timestamp extracts the timestamp from the PostgreSQL Guid.
-// The timestamp is stored in the first 8 bytes as nanoseconds since Unix epoch.
-// Returns the time.Time representation of when the Guid was created.
-func (g GuidPG) Timestamp() time.Time {
-	timestamp := int64(binary.BigEndian.Uint64(g.Guid.UUID[0:8])) // Extract timestamp from first 8 bytes
-	return time.Unix(0, timestamp).UTC()
 }
 
-// GuidPG.Compare compares the PostgreSQL Guid with another PostgreSQL Guid using big-endian byte order.
-// Returns -1 if g < other, 0 if g == other, and 1 if g > other.
+//==============================================
+// GuidPG Methods
+//==============================================
+
+// Timestamp extracts the UTC creation timestamp from the first 8 bytes (Unix nanoseconds).
+func (g GuidPG) Timestamp() time.Time {
+	ts := int64(binary.BigEndian.Uint64(g.UUID[0:8]))
+	return time.Unix(0, ts).UTC()
+}
+
+// Compare compares g with other in big-endian byte order (matching PostgreSQL uuid).
 func (g GuidPG) Compare(other GuidPG) int {
 	return g.Guid.Compare(other.Guid)
 }
 
 //==============================================
-// GuidSS Extension Methods
+// GuidSS Methods
 //==============================================
 
-// Timestamp extracts the timestamp from the SQL Server Guid.
-// The timestamp is stored in the last 8 bytes using SQL Server's Guid ordering rules.
-// Returns the time.Time representation of when the Guid was created.
+// Timestamp extracts the UTC creation timestamp from the last 8 bytes (SQL Server byte order).
 func (g GuidSS) Timestamp() time.Time {
-	encoded := binary.BigEndian.Uint64(g.Guid.UUID[8:]) // Extract timestamp from last 8 bytes (SQL Server format)
-	timestamp := int64(bits.RotateLeft64(encoded, 16))
-	return time.Unix(0, timestamp).UTC()
+	encoded := binary.BigEndian.Uint64(g.UUID[8:16])
+	ts := int64(bits.RotateLeft64(encoded, 16))
+	return time.Unix(0, ts).UTC()
 }
 
-// GuidSS.Compare compares the SQL Server Guid with another SQL Server Guid using SQL Server's byte ordering rules.
-// Returns -1 if g < other, 0 if g == other, and 1 if g > other.
+// Compare compares g with other using SQL Server's uniqueidentifier ordering rules
+// (raw SQL Server bytes in order: 10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3).
 func (g GuidSS) Compare(other GuidSS) int {
-	// SQL Server compares bytes in order: 10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3
-	// https://source.dot.net/#System.Data.Common/System/Data/SQLTypes/SQLGuid.cs,116
-
-	// High 64 bits target order: bytes [10, 11, 12, 13, 14, 15, 8, 9]
-	gHi := bits.RotateLeft64(binary.BigEndian.Uint64(g.Guid.UUID[8:]), 16)
-	oHi := bits.RotateLeft64(binary.BigEndian.Uint64(other.Guid.UUID[8:]), 16)
-
-	if gHi < oHi {
-		return -1
-	}
-	if gHi > oHi {
-		return 1
+	// High 64 bits: bytes [10, 11, 12, 13, 14, 15, 8, 9] (identical in RFC and SQL Server layouts).
+	gHi := bits.RotateLeft64(binary.BigEndian.Uint64(g.UUID[8:16]), 16)
+	oHi := bits.RotateLeft64(binary.BigEndian.Uint64(other.UUID[8:16]), 16)
+	if c := cmp.Compare(gHi, oHi); c != 0 {
+		return c
 	}
 
-	// High bits match; compute low 64 bits lazily.
-	// Low 64 bits target order: bytes [6, 7, 4, 5, 0, 1, 2, 3]
-	ga := binary.BigEndian.Uint64(g.Guid.UUID[:8])
-	oa := binary.BigEndian.Uint64(other.Guid.UUID[:8])
-
-	/* Rearrange ga's 8 bytes from standard layout [0,1,2,3,4,5,6,7] to SQL Server's target layout [6,7,4,5,0,1,2,3]:
-
-	ga bit layout (MSB to LSB):
-	Bits 63..32 = Bytes [0,1,2,3]
-	Bits 31..16 = Bytes [4,5]
-	Bits 15..0  = Bytes [6,7]
-
-	1. (ga << 48): Shifts Bytes [6,7] left by 6 bytes (48 bits).
-	2. ((ga & 0x00000000FFFF0000) << 16): Isolates Bytes [4,5] and shifts them left by 2 bytes (16 bits).
-	3. (ga >> 32): Shifts Bytes [0,1,2,3] right by 4 bytes (32 bits).
-
-	Combining with bitwise OR (|) yields a uint64 byte-ordered: [6,7,4,5,0,1,2,3] */
-	gLo := (ga << 48) | ((ga & 0x00000000FFFF0000) << 16) | (ga >> 32)
-	oLo := (oa << 48) | ((oa & 0x00000000FFFF0000) << 16) | (oa >> 32)
-
-	if gLo < oLo {
-		return -1
-	}
-	if gLo > oLo {
-		return 1
-	}
-
-	return 0
-	/*
-		for _, i := range [16]int{
-			10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3,
-		} {
-			if g.Guid.UUID[i] < other.Guid.UUID[i] {
-				return -1
-			}
-			if g.Guid.UUID[i] > other.Guid.UUID[i] {
-				return 1
-			}
-		}
-		return 0
-	*/
+	// Low 64 bits: g.UUID[0:8] is RFC big-endian, where fields [0..3], [4..5], [6..7] are
+	// byte-reversed relative to SQL Server's raw little-endian bytes src[0..7]. Reading
+	// g.UUID[0:8] as a little-endian uint64 yields MSB->LSB order:
+	// [g.UUID[7], g.UUID[6], g.UUID[5], g.UUID[4], g.UUID[3], g.UUID[2], g.UUID[1], g.UUID[0]]
+	// == [src[6], src[7], src[4], src[5], src[0], src[1], src[2], src[3]].
+	gLo := binary.LittleEndian.Uint64(g.UUID[0:8])
+	oLo := binary.LittleEndian.Uint64(other.UUID[0:8])
+	return cmp.Compare(gLo, oLo)
 }
 
-// LoadFromSQLServerBytes loads a GuidSS from a 16-byte slice in SQL Server order.
-// It swaps the bytes into the correct order for GuidSS.
+// LoadFromSQLServerBytes loads a GuidSS from a 16-byte slice in SQL Server mixed-endian byte order.
 func (g *GuidSS) LoadFromSQLServerBytes(src []byte) error {
 	if len(src) != GuidByteSize {
 		return ErrInvalidGuidSlice
 	}
+	_ = src[GuidByteSize-1] // BCE
 
-	*g = GuidSS{
-		UUID: [16]byte{
-			src[3], src[2], src[1], src[0], // Swap bytes 0-3
-			src[5], src[4], // Swap bytes 4-5
-			src[7], src[6], // Swap bytes 6-7
-			src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15], // Bytes 8-15 remain in order
-		},
+	g.UUID = [GuidByteSize]byte{
+		src[3], src[2], src[1], src[0], // Swap bytes 0-3
+		src[5], src[4], // Swap bytes 4-5
+		src[7], src[6], // Swap bytes 6-7
+		src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15], // Bytes 8-15 remain in order
 	}
-
 	return nil
+}
+
+// SQLServerBytes returns the 16-byte representation of g in SQL Server mixed-endian byte order.
+func (g GuidSS) SQLServerBytes() [GuidByteSize]byte {
+	u := g.UUID
+	return [GuidByteSize]byte{
+		u[3], u[2], u[1], u[0], // Swap bytes 0-3
+		u[5], u[4],
+		u[7], u[6],
+		u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15],
+	}
 }
 
 //==============================================
 // Standalone Functions
 //==============================================
 
-// Nil returns the nil Guid, with all 128 bits set to zero.
+// Nil returns the nil Guid (all 128 bits zero).
 func Nil() Guid { return Guid{} }
 
-// Max returns the maximum Guid, with all 128 bits set to one.
+// Max returns the maximum Guid (all 128 bits one).
 func Max() Guid {
-	return Guid{UUID: [16]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}}
+	return Guid{UUID: [GuidByteSize]byte{
+		0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+		0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	}}
 }
 
-// New generates a new cryptographically secure Guid.
+// New generates a new 128-bit random Guid.
 func New() (g Guid) {
-	guidCacheRefInterface := guidCachePool.Get()
-	guidCacheRef := (*guidCache)((*eface)(unsafe.Pointer(&guidCacheRefInterface)).data)
+	ci := guidCachePool.Get()
+	c := ci.(*guidCache)
 
-	index := guidCacheRef.index
-
-	if index > guidsPerCache-1 {
-		// Reinterpret the contiguous array memory as a byte slice
-		bufferAsByteSlice := unsafe.Slice((*byte)(unsafe.Pointer(&guidCacheRef.buffer)), guidCacheByteSize)
-		cryptoRand.Read(bufferAsByteSlice)
-		index = 0
+	offset := c.offset
+	if uint(offset) > guidCacheByteSize-GuidByteSize {
+		c.refill()
+		offset = 0
 	}
 
-	g = Guid{UUID: guidCacheRef.buffer[index]}
+	copy(g.UUID[:], c.buffer[offset:offset+GuidByteSize])
+	//clear(c.buffer[offset : offset+GuidByteSize])
+	c.offset = offset + GuidByteSize
 
-	guidCacheRef.index = index + 1
-	guidCachePool.Put(guidCacheRefInterface)
+	guidCachePool.Put(ci)
 	return g
 }
 
-// NewPG generates a new PostgreSQL sortable Guid as [8-byte time.Now() timestamp][8 random bytes]
+// NewPG generates a new PostgreSQL sortable Guid as [8-byte UnixNano timestamp][8 random bytes].
 func NewPG() GuidPG {
 	return newPG(time.Now().UnixNano())
 }
 
-func newPG(ts int64) (gpg GuidPG) {
-	gpg.Guid = New()
-	binary.BigEndian.PutUint64(gpg.Guid.UUID[0:8], uint64(ts))
-	return
+func newPG(ts int64) (g GuidPG) {
+	binary.BigEndian.PutUint64(g.UUID[0:8], uint64(ts))
+	binary.LittleEndian.PutUint64(g.UUID[8:16], randUint64())
+	return g
 }
 
-// NewSS generates a new SQL Server sortable Guid as [8 random bytes][8 bytes of SQL Server ordered time.Now() timestamp]
+// NewSS generates a new SQL Server sortable Guid as [8 random bytes][8-byte SQL Server ordered UnixNano timestamp].
 func NewSS() GuidSS {
 	return newSS(time.Now().UnixNano())
 }
 
-func newSS(ts int64) (gss GuidSS) {
-	// based on Microsoft SqlGuid.cs
-	// https://github.com/microsoft/referencesource/blob/5697c29004a34d80acdaf5742d7e699022c64ecd/System.Data/System/Data/SQLTypes/SQLGuid.cs
-	gss.Guid = New()
-	encoded := bits.RotateLeft64(uint64(ts), -16)
-	binary.BigEndian.PutUint64(gss.Guid.UUID[8:], encoded)
-	return
+func newSS(ts int64) (g GuidSS) {
+	binary.LittleEndian.PutUint64(g.UUID[0:8], randUint64())
+	binary.BigEndian.PutUint64(g.UUID[8:16], bits.RotateLeft64(uint64(ts), -16))
+	return g
 }
 
-// NewString generates a new cryptographically secure Guid, and returns it as a Base64Url string.
-// NewString is equivalent to "g := guid.New(); return g.String();".
+// NewString generates a new random Guid and returns its canonical Base64Url string.
 func NewString() string {
 	return New().String()
 }
 
-// Parse parses a Base64Url-encoded string into the Guid.
-// Returns an error if the string is not a valid Guid encoding.
+// Parse parses a 22-character canonical Base64Url string into a Guid.
 func Parse(s string) (g Guid, err error) {
 	if len(s) != GuidBase64UrlByteSize {
 		return Guid{}, ErrInvalidBase64UrlGuidEncoding
 	}
-
-	// Zero-copy conversion of a string to a byte slice
+	// Safe: DecodeBase64URL only reads sBytes and never mutates or retains it.
 	sBytes := unsafe.Slice(unsafe.StringData(s), GuidBase64UrlByteSize)
-
-	if ok := DecodeBase64URL(g.UUID[:], sBytes); !ok {
+	if !DecodeBase64URL(g.UUID[:], sBytes) {
 		return Guid{}, ErrInvalidBase64UrlGuidEncoding
 	}
 	return g, nil
 }
 
-// MustParse returns the Guid represented by Base64Url-encoded string.
-// It calls Parse(s) and panics if it returns an error. Use this only when you are sure the string is a valid Guid encoding.
+// MustParse calls Parse(s) and panics if it returns an error.
 func MustParse(s string) Guid {
 	g, err := Parse(s)
 	if err != nil {
@@ -532,25 +474,16 @@ func MustParse(s string) Guid {
 	return g
 }
 
-// ParseBytes parses a Base64Url-encoded string represented as a byte slice into the Guid.
-// Returns an error if the string byte slice is not a valid Guid encoding.
-// ParseBytes is like Parse, except it parses a string byte slice instead of a string.
+// ParseBytes parses a 22-byte canonical Base64Url slice into a Guid.
 func ParseBytes(src []byte) (g Guid, err error) {
-	if len(src) != GuidBase64UrlByteSize {
-		return Guid{}, ErrInvalidBase64UrlGuidEncoding
-	}
-
-	if ok := DecodeBase64URL(g.UUID[:], src); !ok {
+	if len(src) != GuidBase64UrlByteSize || !DecodeBase64URL(g.UUID[:], src) {
 		return Guid{}, ErrInvalidBase64UrlGuidEncoding
 	}
 	return g, nil
 }
 
-// FromBytes returns a Guid from a 16-byte slice.
-// If src is exactly 16 bytes, its contents are used directly.
-// If src is longer than 16 bytes, only the first 16 bytes are used (excess is silently ignored).
-// This differs from Parse/ParseBytes, which require an exact-length match.
-// Returns ErrInvalidGuidSlice if src is shorter than 16 bytes.
+// FromBytes returns a Guid from the first 16 bytes of src.
+// Excess bytes beyond 16 are ignored; returns ErrInvalidGuidSlice if len(src) < 16.
 func FromBytes(src []byte) (Guid, error) {
 	if len(src) < GuidByteSize {
 		return Guid{}, ErrInvalidGuidSlice
@@ -560,90 +493,82 @@ func FromBytes(src []byte) (Guid, error) {
 	return g, nil
 }
 
-// DecodeBase64URL decodes a Base64Url-encoded src byte slice into a Guid dst byte slice.
-// Does not panic on invalid input.
-// dst must be at least 16 bytes long and src must be at least 22 bytes long (returns false otherwise).
-// dst is modified even if the function returns false.
-func DecodeBase64URL(dst []byte, src []byte) (ok bool) {
-	if (len(dst) < GuidByteSize) || (len(src) < GuidBase64UrlByteSize) {
+// DecodeBase64URL decodes the first 22 bytes of src as canonical Base64Url into dst[:16].
+// Returns false without modifying dst if len(dst) < 16, len(src) < 22, any character is
+// outside the Base64Url alphabet, or the 4 trailing padding bits are non-zero.
+func DecodeBase64URL(dst []byte, src []byte) bool {
+	if len(dst) < GuidByteSize || len(src) < GuidBase64UrlByteSize {
 		return false
 	}
 
-	const lengthMod3 = 1 // 16 % 3 = 1
-	const limit = GuidByteSize - lengthMod3
-
-	// Bounds Check Elimination:
 	_ = dst[GuidByteSize-1]
 	_ = src[GuidBase64UrlByteSize-1]
 
-	j := 0
+	b0 := decodeLookup[src[0]]
+	b1 := decodeLookup[src[1]]
+	b2 := decodeLookup[src[2]]
+	b3 := decodeLookup[src[3]]
+	invalid := b0 | b1 | b2 | b3
+	hi := (uint64(b0) << 58) | (uint64(b1) << 52) | (uint64(b2) << 46) | (uint64(b3) << 40)
 
-	// Process 5 groups of 4 characters to 3 bytes
-	for i := 0; i < limit; i += 3 {
-		b0 := decodeLookup[src[j]]
-		b1 := decodeLookup[src[j+1]]
-		b2 := decodeLookup[src[j+2]]
-		b3 := decodeLookup[src[j+3]]
+	b4 := decodeLookup[src[4]]
+	b5 := decodeLookup[src[5]]
+	b6 := decodeLookup[src[6]]
+	b7 := decodeLookup[src[7]]
+	invalid |= b4 | b5 | b6 | b7
+	hi |= (uint64(b4) << 34) | (uint64(b5) << 28) | (uint64(b6) << 22) | (uint64(b7) << 16)
 
-		if (b0 | b1 | b2 | b3) >= 64 {
-			return false
-		}
+	b8 := decodeLookup[src[8]]
+	b9 := decodeLookup[src[9]]
+	b10 := decodeLookup[src[10]]
+	b11 := decodeLookup[src[11]]
+	invalid |= b8 | b9 | b10 | b11
+	hi |= (uint64(b8) << 10) | (uint64(b9) << 4) | (uint64(b10) >> 2)
+	lo := (uint64(b10) << 62) | (uint64(b11) << 56)
 
-		dst[i] = (b0 << 2) | (b1 >> 4)
-		dst[i+1] = (b1 << 4) | (b2 >> 2)
-		dst[i+2] = (b2 << 6) | b3
-		j += 4
-	}
+	b12 := decodeLookup[src[12]]
+	b13 := decodeLookup[src[13]]
+	b14 := decodeLookup[src[14]]
+	b15 := decodeLookup[src[15]]
+	invalid |= b12 | b13 | b14 | b15
+	lo |= (uint64(b12) << 50) | (uint64(b13) << 44) | (uint64(b14) << 38) | (uint64(b15) << 32)
 
-	// Handle the remaining 2 characters to 1 byte
-	b0 := decodeLookup[src[j]]
-	b1 := decodeLookup[src[j+1]]
+	b16 := decodeLookup[src[16]]
+	b17 := decodeLookup[src[17]]
+	b18 := decodeLookup[src[18]]
+	b19 := decodeLookup[src[19]]
+	invalid |= b16 | b17 | b18 | b19
+	lo |= (uint64(b16) << 26) | (uint64(b17) << 20) | (uint64(b18) << 14) | (uint64(b19) << 8)
 
-	// The final Base64 sextet contains only two data bits. Reject non-zero
-	// padding bits so every Guid has exactly one accepted representation.
-	if (b0|b1) >= 64 || b1&0x0F != 0 {
+	b20 := decodeLookup[src[20]]
+	b21 := decodeLookup[src[21]]
+	invalid |= b20 | b21
+	lo |= (uint64(b20) << 2) | (uint64(b21) >> 4)
+
+	// Reject any invalid character (value 0xFF) or non-zero trailing 4 padding bits.
+	if invalid >= 64 || b21&0x0F != 0 {
 		return false
 	}
 
-	dst[limit] = (b0 << 2) | (b1 >> 4)
+	binary.BigEndian.PutUint64(dst[0:8], hi)
+	binary.BigEndian.PutUint64(dst[8:16], lo)
 	return true
 }
 
-// Read fills b with cryptographically secure random bytes.
-// It never returns an error, and always fills b entirely.
-// guid.Read() is up to 7x faster than crypto/rand.Read() for small slices.
-// if b is > 512 bytes, it simply calls crypto/rand.Read().
-func Read(b []byte) (n int, err error) {
-	return Reader.Read(b)
+// Read fills b with random bytes from Reader.
+// With the default Reader, it never returns an error and always fills b entirely.
+func Read(b []byte) (int, error) {
+	if r, ok := Reader.(reader); ok {
+		return r.Read(b)
+	}
+	return io.ReadFull(Reader, b)
 }
 
 //==============================================
-// Internal Variables
+// Lookup Tables
 //==============================================
 
-// guidCachePool is a sync.Pool that holds guidCache instances.
-var guidCachePool = sync.Pool{
-	New: func() any {
-		return &guidCache{index: guidsPerCache}
-	},
-}
-
-/********************************************************
-	c# code to generate the decodeLookup table:
-	Span<byte> decodeLookup = stackalloc byte[byte.MaxValue+1];
-	decodeLookup.Fill(0xFF); // Initialize with invalid value
-
-	for (var i = 0; i < BASE64URL_ALPHABET_STRING.Length; i++)
-	{ decodeLookup[BASE64URL_ALPHABET_STRING[i]] = (byte)i;	}
-
-	"[".Dump();
-	for (var i = 0; i < decodeLookup.Length; ++i)
-		{ Console.Write($"0x{decodeLookup[i]:X2},"); if ((i + 1) % 8 == 0) "".Dump(); }
-	"]".Dump();
-*********************************************************/
-
-// decodeLookup is a lookup table for decoding Base64Url characters to their byte values.
-// Values outside the Base64Url alphabet are marked with 0xFF.
+// decodeLookup maps ASCII byte values to 6-bit Base64Url values (0..63), or 0xFF if invalid.
 var decodeLookup = [256]byte{
 	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
